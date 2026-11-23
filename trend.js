@@ -53,6 +53,15 @@ export const SIZING_PROFILES = {
     stopMode: 'struct_atr', atrMult: 1.5, bufferAtr: 0.3,
     minStopPct: 1.0, maxStopPct: 8,
   },
+  C3: {
+    key: 'C3', label: 'C3 小账户',
+    riskPct: 2.5, maxWeightPct: 100,
+    maxPositions: 12, maxSector: 3,
+    maxNotionalPct: 250, maxMarginPct: 40, maxRiskPct: 12,
+    marginRatePct: 10,
+    stopMode: 'struct_atr', atrMult: 1.5, bufferAtr: 0.3,
+    minStopPct: 1.0, maxStopPct: 8,
+  },
   C2: {
     key: 'C2', label: 'C2 观察',
     riskPct: 1.5, maxWeightPct: 50,
@@ -62,6 +71,25 @@ export const SIZING_PROFILES = {
     minStopPct: 1.0, maxStopPct: 8,
   },
 }
+
+/**
+ * 策略注册表：多个信号源共享同一套账户、持仓、任务和确认。
+ * - breakout：主策略，使用当前 C1/C2/C3 定仓配置；
+ * - rebound：辅2，使用自己的 REBOUND_CONFIG 生成信号，定仓/组合仍走账户配置。
+ */
+export const STRATEGIES = {
+  breakout: {
+    key: 'breakout', label: '通道突破', channel: 'main',
+    seriesCfg: (accountCfg) => accountCfg,
+    signal: (series, i, cfg) => breakoutSignal(series[i], cfg),
+  },
+  rebound: {
+    key: 'rebound', label: '辅2 反弹', channel: 'rebound',
+    seriesCfg: () => REBOUND_CONFIG,
+    signal: (series, i, cfg) => reboundSignal(series, i, cfg),
+  },
+}
+export const DEFAULT_STRATEGY_KEYS = ['breakout', 'rebound']
 
 /**
  * 建仓止损：默认 5% 固定；C1/C2 用「55 日破位 + 0.3ATR 缓冲」，
@@ -399,7 +427,7 @@ export function replaySeries(series, { cfg = TREND_DEFAULTS, signalFn = breakout
       const hit = stopHit(row, pos, cfg)
       if (hit) {
         const exitPrice = hit === 'gap' ? row.o : pos.stopPrice
-        trades.push({ ...pos, exitIndex: i, exitDate: row.date, exitPrice, exitReason: 'stop', pnlPct: ((exitPrice / pos.entryPrice) - 1) * 100 * pos.dir })
+        trades.push({ ...pos, exitIndex: i, exitDate: row.date, exitPrice, exitReason: 'stop', gap: hit === 'gap', pnlPct: ((exitPrice / pos.entryPrice) - 1) * 100 * pos.dir })
         if (i === series.length - 1) stoppedToday = { ...trades[trades.length - 1] }
         pos = null
       } else {
@@ -546,4 +574,69 @@ export function applyPortfolio(positions, cfg = TREND_DEFAULTS) {
     accepted.push(p)
   }
   return { accepted, rejected }
+}
+
+/**
+ * 统一暴露/资金准入：并发、板块、名义、保证金、风险一次算。
+ * base 可以是手动真实持仓（优先占用），candidates 是策略仓或明日任务。
+ * 返回的 accepted 包含 base；调用方按 source/manual 自行拆分。
+ */
+export function exposureValue(item, cfg = TREND_DEFAULTS) {
+  const lots = Number(item.lots) || 0
+  const multiplier = Number(item.multiplier) || 0
+  const price = Number(item.entryRef ?? item.entryPrice ?? item.close) || 0
+  const stop = Number(item.stop ?? item.stopPrice ?? item.entryStop) || 0
+  const notional = lots * price * multiplier
+  const margin = notional * ((Number(cfg.marginRatePct) || 10) / 100)
+  const risk = lots * Math.abs(price - stop) * multiplier
+  return { lots, notional, margin, risk }
+}
+
+export function admitExposure(candidates, base = [], cfg = TREND_DEFAULTS, equity = 0) {
+  const accepted = base.slice()
+  const rejected = []
+  const used = { notional: 0, margin: 0, risk: 0 }
+  for (const p of base) {
+    const v = exposureValue(p, cfg)
+    used.notional += v.notional
+    used.margin += v.margin
+    used.risk += v.risk
+  }
+  const limitNotional = equity > 0 ? (equity * cfg.maxNotionalPct) / 100 : Infinity
+  const limitMargin = equity > 0 ? (equity * cfg.maxMarginPct) / 100 : Infinity
+  const limitRisk = equity > 0 ? (equity * cfg.maxRiskPct) / 100 : Infinity
+  const codes = new Set(base.map((p) => p.code))
+
+  for (const p of candidates) {
+    if (codes.has(p.code)) {
+      rejected.push({ ...p, reject: `已持有 ${p.code}，不重复占暴露` })
+      continue
+    }
+    if (accepted.length >= cfg.maxPositions) {
+      rejected.push({ ...p, reject: `并发已达上限 ${cfg.maxPositions}` })
+      continue
+    }
+    const sameSector = accepted.filter((q) => q.sector === p.sector).length
+    if (sameSector >= cfg.maxSector) {
+      rejected.push({ ...p, reject: `板块「${p.sector}」已达上限 ${cfg.maxSector}` })
+      continue
+    }
+    const v = exposureValue(p, cfg)
+    if (equity > 0 && v.lots > 0 &&
+      (used.notional + v.notional > limitNotional ||
+       used.margin + v.margin > limitMargin ||
+       used.risk + v.risk > limitRisk)) {
+      rejected.push({
+        ...p,
+        reject: `组合上限：名义 ${((used.notional + v.notional) / equity * 100).toFixed(0)}% / 保证金 ${((used.margin + v.margin) / equity * 100).toFixed(0)}% / 风险 ${((used.risk + v.risk) / equity * 100).toFixed(1)}%`,
+      })
+      continue
+    }
+    accepted.push(p)
+    codes.add(p.code)
+    used.notional += v.notional
+    used.margin += v.margin
+    used.risk += v.risk
+  }
+  return { accepted, rejected, used }
 }

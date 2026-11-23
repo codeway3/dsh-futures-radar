@@ -25,24 +25,25 @@ stop / take-profit**, journalling every alert for post-trade review.
 Signals are computed on EastMoney's **weighted index** (`159.<variety>fi`) to avoid roll gaps. The
 index itself is not tradeable, so fills are modelled at the next open of the main continuous contract.
 
+**Single-source mode:** only EastMoney weighted daily bars are used. On fetch failure the cache is kept
+and shown as stale; Sina main-continuous bars are no longer appended to the weighted history.
+
 Backtest conventions and known caveats: [docs/trend-strategy.md](docs/trend-strategy.md) (Chinese).
+PA (Al Brooks) phase-2 evaluation: [docs/pa-strategy.md](docs/pa-strategy.md) (Chinese) — strong-bar,
+range and failed-breakout filters did not survive out-of-sample testing, so they stay advisory only.
+Cross-sectional momentum evaluation: [docs/xs-momentum.md](docs/xs-momentum.md) (Chinese) — 20/60/120/250-day
+long-short variants were not profitable, and all were negative in 2017.
+ATR mean-reversion evaluation: [docs/atr-reversion.md](docs/atr-reversion.md) (Chinese) — win rate reached
+55%, but PF was only 0.46 and max drawdown −86% to −97%.
+Pairs evaluation: [docs/pairs.md](docs/pairs.md) (Chinese) — only SF/SM was positive on main-continuous
+data, and it turned negative on weighted indices.
 The SAR stop variant was retracted after a look-ahead fix (PF 1.14 vs 1.39); the default is now the
 C1 structural stop (struct_atr / 1% / 50%).
 
-## Backtest (C1 structural-stop approximation, 2015-01 → 2026-11)
+## Backtest (2015-01 → 2026-11)
 
-| Metric | C1 approximation |
-|---|---:|
-| Trades | 1202 |
-| Win rate | 29.1% |
-| Profit factor | 1.65 |
-| Annualized return | +20.2% |
-| Max drawdown | −26.8% |
-
-Conventions: weighted index, 0.2% cost, max 8 concurrent / 2 per sector, C1 (struct_atr / 1% / 50%).
-This is a simplified replay: no daily mark-to-market and no portfolio caps (150% notional / 30% margin /
-5% risk), so live results should be lower. The old fixed 5% / 0.6% / 12% figures (1641 trades, PF 1.39,
-+6.7% annualized, 14.7% drawdown) no longer describe the default strategy.
+All published numbers come from `scripts/backtest-profiles.mjs`; the old fixed-stop figures remain only as
+historical context.
 
 ## Alerts
 
@@ -50,6 +51,7 @@ This is a simplified replay: no daily mark-to-market and no portfolio caps (150%
 |---|---|---|
 | `trigger` | Price crosses the 55-day high/low intraday (warning only) | normal |
 | `stop` | A position touches its stop price | strong |
+| `gap` | The open has already gapped through the stop; filled at the open and logged | strong |
 | `tp` | A position reaches 2R (**hint only**, not part of backtest exits) | major |
 | `confirm` | After the close: close beyond the channel + volume ratio + TRIX all pass. The alert states the concrete entry window (tonight's 21:00 night session / next day 09:00 morning session); whether to open is decided by the next-session task list (accepted by the portfolio → strong, rejected → normal) | strong/normal |
 
@@ -80,21 +82,55 @@ jq -r 'select(.code=="RB0") | [.day,.kind,.price,.text] | @tsv' \
   ~/.dsh/futures-radar/alerts.jsonl
 ```
 
-## Sizing profiles (C1 default / C2 observation)
+### Same-signal sizing comparison (500k, with portfolio caps)
+
+`npm run backtest` uses weighted-index bars 2015-01 → 2026-11, 0.1%/side cost, max 8 concurrent /
+2 per sector, and compares only the sizing profile:
+
+| Profile | Trades | Win rate | PF | Annualized | Max drawdown | Ending equity |
+|---|---:|---:|---:|---:|---:|---:|
+| C1 | 589 | 30.1% | 1.41 | +9.2% | −19.1% | 1.375M |
+| C2 | 684 | 29.1% | 1.25 | +8.1% | −28.9% | 1.231M |
+| **C3** | **257** | **31.1%** | **1.82** | **+15.9%** | **−24.1%** | **2.753M** |
+
+C3 now uses 12 concurrent positions, 3 per sector, 250% portfolio notional and a 12% portfolio risk
+cap. That lifts the trade count from 182 to 257 (~21.7/year) while keeping the 2.5% per-trade risk, so
+500k still buys one lot of CU/SN/AG. The cost is a higher drawdown (24.1% vs 19.1%), and actual max
+concurrency is still 3 — the 12 slots are a ceiling, not a target.
+
+## Sizing profiles (C1 default / C2 observation / C3 small account)
 
 Open the left-sidebar **Trend Radar** entry → **Config**. Enter dynamic account equity; risk per trade
 is fixed by the profile:
 
 | Profile | Risk/trade | Portfolio notional | Portfolio margin | Portfolio risk | Notes |
 |---|---|---|---|---|---|
-| **C1 conservative (default)** | 1.0% | 150% | 30% | 5% | Structural stop + 0.3ATR; 1 CU lot ≈ 1.8% risk, 0 lots at 1M |
+| **C1 conservative (default)** | 1.0% | 150% | 30% | 5% | Structural stop + 0.3ATR; at 500k CU/SN/AG size to 0 |
 | **C2 observation** | 1.5% | 200% | 40% | 8% | More aggressive, comparison only |
+| **C3 small account** | 2.5% | 250% | 40% | 12% | 12 positions / 3 per sector; at 500k, 1 lot of CU/SN/AG; 100% single-name notional cap |
 
 ```
 stop distance = broken 55-day level + 0.3ATR (falls back to 1.5ATR when the level is on the wrong side, 1%–8%)
-position size = min(risk/trade ÷ stop distance, 50%)
+position size = min(risk/trade ÷ stop distance, notional cap; C1/C2 50%, C3 100%)
 lots          = min(notional budget ÷ contract, risk budget ÷ per-lot risk)   (rounded down)
 ```
+
+### Parallel strategies (phase 1, shared account)
+
+Two strategy sources are registered:
+
+- `breakout` — main strategy, uses the active C1/C2/C3 sizing profile;
+- `rebound` — right-side confirmation after a sharp drop, with its own signal/stop config but the
+  same account sizing.
+
+Toggle them in **Config → Parallel strategies**. Phase 1 shares one account:
+
+- one shared set of positions, tasks, confirmations, manual positions and skips;
+- same code + same direction is merged into one task tagged `breakout + rebound`;
+- opposite directions are a strategy conflict: no automatic entry, only a rejection record;
+- a code already held is never opened again by another strategy;
+- disabling a strategy stops new entries but keeps its existing shared positions and their exits;
+- every task/confirmation carries a `strategy` tag.
 
 Portfolio caps keep positions oldest-first and drop the **newest** position when notional, margin or
 risk would exceed the cap; rejected entries are returned as `capRejected`.
@@ -112,6 +148,7 @@ position. Positions reconstructed from daily bars while the plugin was offline a
 npm run trend                                    # scan 61 varieties, print the next-session plan
 node scripts/trend-scan.mjs --json               # machine-readable
 node scripts/trend-scan.mjs --only=RB,M --date=2026-11-09
+node scripts/trend-scan.mjs --profile=C3 --equity=500000 --strategies=breakout
 ```
 
 Default output (monitoring scope only):
@@ -140,7 +177,7 @@ npm run selftest:trend:monitor    # alert logic (incl. runtime end-to-end)
 The left-sidebar **Trend Radar** icon opens the main page with two tabs:
 
 - **Signals**: status, positions (lots/actual risk/margin), 0-lot signals, next-day tasks, close confirmation, recent alerts;
-- **Config**: account equity, sizing profile (C1/C2), included/excluded varieties.
+- **Config**: account equity, sizing profile (C1/C2/C3), parallel strategies, included/excluded varieties.
 
 There is no standalone settings page, enable switch or quiet hours any more; removing the plugin stops it.
 A 30-minute pause remains at the top of the Signals tab.

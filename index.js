@@ -106,6 +106,7 @@ export function apply(ctx) {
             date: trendRuntime.state.lastDate,
             positions: trendRuntime.state.positions.length,
             tasks: (trendRuntime.state.tasks || []).length,
+            strategies: trendRuntime.state.strategies,
             error: trendRuntime.state.lastError,
           } : null,
         })
@@ -157,7 +158,21 @@ export function apply(ctx) {
         const equity = Number(url.searchParams.get('equity') || 0) || 0
         const riskPct = Number(url.searchParams.get('risk') || 0) || undefined
         const profile = url.searchParams.get('profile') || undefined
+        const strategies = url.searchParams.get('strategies') || undefined
         const manualAction = url.searchParams.get('manual')
+        if (url.searchParams.get('reset') === '1') {
+          const result = trendRuntime.resetStart()
+          respond(res, result.ok ? 200 : 400, result)
+          return
+        }
+        if (manualAction === 'skip') {
+          const result = trendRuntime.manualSkip({
+            code: url.searchParams.get('code') || '',
+            day: url.searchParams.get('day') || '',
+          })
+          respond(res, result.ok ? 200 : 400, result)
+          return
+        }
         if (manualAction === 'open') {
           const result = trendRuntime.manualOpen({
             code: url.searchParams.get('code') || '',
@@ -178,7 +193,7 @@ export function apply(ctx) {
           respond(res, result.ok ? 200 : 400, result)
           return
         }
-        const body = await trendRuntime.tick({ equity, riskPct, profile })
+        const body = await trendRuntime.tick({ equity, riskPct, profile, strategies })
         respond(res, 200, body)
         return
       }

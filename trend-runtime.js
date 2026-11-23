@@ -12,8 +12,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, entryStopPrice, computeSeries, replaySeries, planVariety, applyPortfolio, buildPlan,
-  breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionWeight, positionLots,
+  TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, STRATEGIES, DEFAULT_STRATEGY_KEYS, entryStopPrice, computeSeries, replaySeries, planVariety, applyPortfolio, buildPlan,
+  breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionWeight, positionLots, admitExposure,
 } from './trend.js'
 import { buildMonitorLevels, evaluateOne, MONITOR_DEFAULTS } from './trend-monitor.js'
 
@@ -29,6 +29,10 @@ const BREAKER_AFTER = 3 // 连续失败几次后熔断
 // 熔断时长：3 次 6 小时，4 次 12 小时，5 次及以上 24 小时
 const breakerMs = (n) => (n >= 5 ? 24 * 60 * 60 * 1000 : n === 4 ? 12 * 60 * 60 * 1000 : 6 * 60 * 60 * 1000)
 const HERE = path.dirname(fileURLToPath(import.meta.url))
+// 东财 K 线接口被连续拒绝时，先冷却 30 分钟，期间保持缓存，不自动切源
+let eastmoneyFailures = 0
+let eastmoneyCooldownUntil = 0
+const EASTMONEY_COOLDOWN_MS = 30 * 60 * 1000
 
 /** 合约乘数表（手数计算用）：不可读时返回空表，手数显示为 — */
 function loadMultipliers() {
@@ -145,26 +149,78 @@ function varietyOf(code) {
   return String(code).replace(/\d+$/, '')
 }
 
-async function fetchWeighted(varLower, { begin, end }) {
-  const secid = `159.${varLower}fi`
-  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1`
-    + `&beg=${begin}&end=${end}&fields1=f1,f2,f3&fields2=${FIELDS}`
+async function fetchSinaDaily(varUpper, { begin, end, since } = {}) {
+  const symbol = `${varUpper}0`
+  const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${symbol}=/InnerFuturesNewService.getDailyKLine?symbol=${symbol}`
   const res = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout?.(10000),
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout?.(15000),
   })
-  if (!res.ok) throw new Error(`上游 ${res.status}`)
-  const json = await res.json()
-  const data = json?.data
-  if (!data?.klines?.length) return null
+  if (!res.ok) throw new Error(`新浪日线 ${res.status}`)
+  const text = await res.text()
+  const from = text.indexOf('[')
+  const to = text.lastIndexOf(']')
+  if (from < 0 || to <= from) return null
+  let rows
+  try {
+    rows = JSON.parse(text.slice(from, to + 1))
+  } catch {
+    return null
+  }
   const bars = []
-  for (const line of data.klines) {
-    const [date, o, c, h, l, v] = line.split(',')
-    const bar = { date, o: Number(o), c: Number(c), h: Number(h), l: Number(l), v: Number(v) }
+  for (const row of rows) {
+    const date = String(row.d || '')
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+    if (begin && date < begin) continue
+    if (end && date > end) continue
+    // 只补缓存最后一天之后的新日线，避免把主连价格覆盖到加权历史里
+    if (since && date <= since) continue
+    const bar = { date, o: Number(row.o), c: Number(row.c), h: Number(row.h), l: Number(row.l), v: Number(row.v) }
     if (![bar.o, bar.c, bar.h, bar.l].every(Number.isFinite)) continue
     bars.push(bar)
   }
   return bars
+}
+
+async function fetchWeighted(varLower, { begin, end } = {}) {
+  // 单源模式：东财加权失败时只保留缓存，不再把新浪主连追加到加权历史。
+  if (Date.now() < eastmoneyCooldownUntil) throw new Error('东财日线冷却中，保持缓存')
+  const secid = `159.${varLower}fi`
+  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1`
+    + `&beg=${begin}&end=${end}&fields1=f1,f2,f3&fields2=${FIELDS}`
+  let failed = false
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
+      signal: AbortSignal.timeout?.(10000),
+    })
+    if (!res.ok) throw new Error(`上游 ${res.status}`)
+    const json = await res.json()
+    const data = json?.data
+    if (data?.klines?.length) {
+      const bars = []
+      for (const line of data.klines) {
+        const [date, o, c, h, l, v] = line.split(',')
+        const bar = { date, o: Number(o), c: Number(c), h: Number(h), l: Number(l), v: Number(v) }
+        if (![bar.o, bar.c, bar.h, bar.l].every(Number.isFinite)) continue
+        bars.push(bar)
+      }
+      if (bars.length) {
+        eastmoneyFailures = 0
+        eastmoneyCooldownUntil = 0
+        return bars
+      }
+    }
+    failed = true
+  } catch {
+    failed = true
+  } finally {
+    if (failed) {
+      eastmoneyFailures += 1
+      if (eastmoneyFailures >= 3) eastmoneyCooldownUntil = Date.now() + EASTMONEY_COOLDOWN_MS
+    }
+  }
+  throw new Error('东财日线获取失败，保持缓存')
 }
 
 export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
@@ -195,7 +251,9 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     bars: {},          // var → bars
     updatedAt: 0,
     lastDate: null,
-    positions: [],     // 组合层接受后的持仓
+    dataSource: 'weighted', // 当前只使用东财加权指数，禁止与主连混写
+    positions: [],     // 组合层接受后的共享持仓
+    strategies: DEFAULT_STRATEGY_KEYS.slice(), // 启用的策略源（共享同一账户/持仓）
     levels: new Map(), // code → monitor levels
     prevClose: new Map(), // code → 加权前收盘（主连/加权比价锚点）
     refreshTriedAt: 0,    // 上次尝试刷新日线的时间（避免每 tick 全量重拉）
@@ -203,6 +261,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     pausedUntil: 0,       // 熔断截止时间（连续失败后暂停刷新）
     confirmPending: false, // 已收盘但日线未更新，确认扫描挂起
     confirmPendingDay: null, // 待定所属交易日
+    closeRefreshAt: 0, // 收盘确认窗口上次强制补刷新的时间
     confirmWindow: null, // 最近一次确认对应的入场窗口文案
     historical: 0, // 监控起点之前的历史持仓数（仅展示）
     rejectedTasks: [], // 被组合层拒绝的开仓（给确认卡片标注）
@@ -211,6 +270,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     confirmSent: new Set(), // 已推送过的收盘确认，按 code|confirm|day，不随 seen 清空
     ratioAnchor: new Map(), // code|signalDay → 主连/加权比价，首次确认后固化
     ratioJumpLogged: new Set(), // code|settledDay，夜盘比价异常只记一次
+    gapLogged: new Set(), // code|entryDate|exitDate，跳空穿越止损日志去重
     startDate: null,   // 监控起点（早于此日入场的历史仓位不展示）
     confirmDay: null,  // 已完成收盘确认扫描的日期
     confirmed: [],     // 今日收盘确认（明日开盘入场）
@@ -226,8 +286,11 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     capRejected: [],     // 因组合上限被剔除的仓位
     manual: [],          // 用户手动确认的真实持仓（带买入价）
     manualClosed: [],    // 已平仓的手动持仓，供回顾验证
+    skipped: [],         // 用户选择“不买入”的信号，键 code|day
     dirty: true,
     lastError: null,
+    lastErrorSource: null,
+    lastRefreshOk: null,
   }
 
   function load() {
@@ -253,12 +316,15 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         state.ratioAnchor = new Map(Object.entries(rt.ratioAnchor).slice(-500))
       }
       if (Array.isArray(rt?.ratioJumpLogged)) state.ratioJumpLogged = new Set(rt.ratioJumpLogged.slice(-200))
+      if (Array.isArray(rt?.zeroAlerted)) state.zeroAlerted = new Set(rt.zeroAlerted.slice(-500))
+      if (Array.isArray(rt?.gapLogged)) state.gapLogged = new Set(rt.gapLogged.slice(-500))
     } catch { /* 首次运行 */ }
     // 手动确认真实持仓（与策略回放分开，只有用户确认才进入这里）
     try {
       const raw = JSON.parse(fs.readFileSync(manualPath, 'utf8'))
       if (Array.isArray(raw?.positions)) state.manual = raw.positions
       if (Array.isArray(raw?.closed)) state.manualClosed = raw.closed.slice(-100)
+      if (Array.isArray(raw?.skipped)) state.skipped = raw.skipped.slice(-200)
     } catch { /* 没有手动持仓文件 */ }
     bootAt = state.lastTickAt || 0
   }
@@ -266,7 +332,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
   function saveManual() {
     try {
       fs.mkdirSync(path.dirname(manualPath), { recursive: true })
-      fs.writeFileSync(manualPath, JSON.stringify({ positions: state.manual, closed: state.manualClosed.slice(-100) }, null, 2))
+      fs.writeFileSync(manualPath, JSON.stringify({ positions: state.manual, closed: state.manualClosed.slice(-100), skipped: state.skipped.slice(-200) }, null, 2))
     } catch (err) {
       logger?.warn?.(`futures-radar: 手动持仓写入失败 ${String(err)}`)
     }
@@ -290,6 +356,8 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         ratioAnchorVersion: RATIO_ANCHOR_VERSION,
         ratioAnchor: Object.fromEntries(Array.from(state.ratioAnchor || new Map()).slice(-500)),
         ratioJumpLogged: Array.from(state.ratioJumpLogged || []).slice(-200),
+        zeroAlerted: Array.from(state.zeroAlerted || []).slice(-500),
+        gapLogged: Array.from(state.gapLogged || []).slice(-500),
       }))
     } catch { /* 运行态写失败不影响主流程 */ }
   }
@@ -328,6 +396,9 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
               ratioSeen.add(anchorKey)
             }
           }
+        }
+        if (ev?.kind === 'zero-lot' && ev.code && ev.entryDate) {
+          state.zeroAlerted.add(`${ev.code}|${ev.entryDate}`)
         }
         if (days.has(ev?.day) && ev.code && ev.kind) state.seen.add(`${ev.code}|${ev.kind}|${ev.day}`)
       } catch {
@@ -387,6 +458,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         return /^[A-Za-z]+$/.test(v) && !['IC', 'IF', 'IH', 'IM', 'T', 'TF', 'TL', 'TS'].includes(v.toUpperCase())
       })
       let changed = 0
+      let failed = 0
       const queue = targets.slice()
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
       const worker = async () => {
@@ -404,10 +476,11 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
               if (b > fullBegin) begin = b
             }
           }
-          // 间隔 1–2 秒 + 抖动：东财对并发/请求节奏敏感，宁可慢一点
-          await sleep(1000 + Math.random() * 1000)
+          // 2 并发、间隔 1.5–3 秒 + 抖动：东财对批量抓取敏感，宁可慢一点
+          await sleep(1500 + Math.random() * 1500)
+          const since = prev?.[prev.length - 1]?.date
           try {
-            const bars = await fetchBars(v.toLowerCase(), { begin: ymd(begin), end: ymd(end) })
+            const bars = await fetchBars(v.toLowerCase(), { begin: ymd(begin), end: ymd(end), since })
             if (bars && bars.length) {
               if (prev) {
                 state.bars[v] = mergeBars(prev, bars)
@@ -419,10 +492,17 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             }
           } catch (err) {
             state.lastError = String(err?.message || err)
+            state.lastErrorSource = 'refresh'
+            failed += 1
           }
         }
       }
-      await Promise.all(Array.from({ length: 3 }, worker))
+      await Promise.all(Array.from({ length: 2 }, worker))
+      state.lastRefreshOk = failed === 0
+      if (failed === 0 && state.lastErrorSource === 'refresh') {
+        state.lastError = null
+        state.lastErrorSource = null
+      }
       state.loadedAt = Date.now()
       // 只有真的拿到过数据才推进 updatedAt；全部失败时保持旧时间戳，收盘守卫就不会被绕过
       if (changed) {
@@ -442,16 +522,21 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     const names = new Map()
     const rawTasks = []
     // 先给任务算手数：0 手不占组合名额，让后面的可执行品种补位
-    const sizeTask = (t, row, cfg) => {
+    const sizeTask = (t, row, stopCfg, sizeCfg = stopCfg) => {
       const mult = multipliers.contracts[varietyOf(t.code)]
       if (!(equity > 0) || !mult || !t.dir) return { ...t, lots: null }
-      const stop = stopLevel(row, { dir: t.dir, entryPrice: row.c }, cfg)
-      const size = positionLots({ entryPrice: row.c, stopPrice: stop, equity, riskPct: cfg.riskPct, maxWeightPct: cfg.maxWeightPct, multiplier: mult })
-      return { ...t, lots: size?.lots ?? null }
+      const stop = stopLevel(row, { dir: t.dir, entryPrice: row.c }, stopCfg)
+      const size = positionLots({ entryPrice: row.c, stopPrice: stop, equity, riskPct: sizeCfg.riskPct, maxWeightPct: sizeCfg.maxWeightPct, multiplier: mult })
+      return { ...t, lots: size?.lots ?? null, entryRef: row.c, stop, multiplier: mult }
     }
     const lastRows = new Map()
     let illiquid = 0
     let lastDate = null
+    const enabled = (Array.isArray(state.strategies) ? state.strategies : DEFAULT_STRATEGY_KEYS)
+      .filter((key) => !!STRATEGIES[key])
+    if (!enabled.length) enabled.push('breakout')
+    // 持仓和退出权不随开关消失：关闭某策略后仍要回放它的已有仓位并允许它管理退出。
+    const replayKeys = Object.keys(STRATEGIES)
 
     for (const code of codes) {
       const v = varietyOf(code)
@@ -470,25 +555,30 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const lv = buildMonitorLevels(series, activeCfg)
       if (lv) levels.set(code, { ...lv, code, name, sector })
 
-      const main = replaySeries(series, { cfg: activeCfg, signalFn: (s, i) => breakoutSignal(s[i], activeCfg), sector, fromDate: state.startDate })
-      for (const t of main.trades) all.push({ code, name, sector, channel: 'main', ...t, exitDate: t.exitDate, exitReason: t.exitReason })
-      if (main.pos) all.push({ code, name, sector, channel: 'main', ...main.pos, exitDate: null, exitReason: null })
-      const tMain = planVariety(series, { cfg: activeCfg, channel: 'main', sector, fromDate: state.startDate })
-      if (tMain) {
-        const task = { ...tMain, code, name }
-        const sized = sizeTask(task, series[series.length - 1], activeCfg)
-        if ((task.action !== 'open' && task.action !== 'reverse') || sized.lots !== 0) rawTasks.push(sized)
-      }
-
-      const seriesR = computeSeries(bars, REBOUND_CONFIG)
-      const rb = replaySeries(seriesR, { cfg: REBOUND_CONFIG, signalFn: (s, i) => reboundSignal(s, i, REBOUND_CONFIG), sector, fromDate: state.startDate })
-      for (const t of rb.trades) all.push({ code, name, sector, channel: 'rebound', ...t, exitDate: t.exitDate, exitReason: t.exitReason })
-      if (rb.pos) all.push({ code, name, sector, channel: 'rebound', ...rb.pos, exitDate: null, exitReason: null })
-      const tR = planVariety(seriesR, { cfg: REBOUND_CONFIG, channel: 'rebound', sector, fromDate: state.startDate })
-      if (tR) {
-        const task = { ...tR, code, name }
-        const sized = sizeTask(task, seriesR[seriesR.length - 1], REBOUND_CONFIG)
-        if ((task.action !== 'open' && task.action !== 'reverse') || sized.lots !== 0) rawTasks.push(sized)
+      // 多个策略源共享同一套账户/组合；每个源只产出自己的信号，不单独持仓。
+      for (const key of replayKeys) {
+        const def = STRATEGIES[key]
+        const cfg = def.seriesCfg(activeCfg)
+        const seriesS = key === 'breakout' ? series : computeSeries(bars, cfg)
+        const rep = replaySeries(seriesS, {
+          cfg,
+          signalFn: (s, i) => def.signal(s, i, cfg),
+          sector,
+          fromDate: state.startDate,
+        })
+        for (const t of rep.trades) all.push({ code, name, sector, channel: def.channel, strategy: key, ...t, exitDate: t.exitDate, exitReason: t.exitReason })
+        if (rep.pos) all.push({ code, name, sector, channel: def.channel, strategy: key, ...rep.pos, exitDate: null, exitReason: null })
+        const task = planVariety(seriesS, {
+          cfg, channel: def.channel, sector, signalFn: def.signal, fromDate: state.startDate,
+        })
+        if (task) {
+          const full = { ...task, code, name, strategy: key, channel: def.channel }
+          // 关闭的策略不再开新仓，但它已有的持仓仍可发平仓/反手任务。
+          if (full.action === 'open' && !enabled.includes(key)) continue
+          // 定仓统一按账户配置；止损形态仍按策略自己的配置计算
+          const sized = sizeTask(full, seriesS[seriesS.length - 1], cfg, activeCfg)
+          if ((full.action !== 'open' && full.action !== 'reverse') || sized.lots !== 0) rawTasks.push(sized)
+        }
       }
     }
 
@@ -504,7 +594,15 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       : 0
     // 本次启动前的最后运行时间：entryDate 晚于它说明是离线期间补算出来的仓位
     const bootDate = bootAt ? ymdOf(new Date(bootAt)) : (state.startDate || '')
-    const { accepted } = applyPortfolio(scoped, activeCfg)
+    const { accepted: acceptedRaw } = applyPortfolio(scoped, activeCfg)
+    // 共享账户：同一品种只保留最早的一笔持仓，避免两个策略同时开同一品种。
+    const accepted = []
+    const positionCodes = new Set()
+    for (const p of acceptedRaw) {
+      if (positionCodes.has(p.code)) continue
+      positionCodes.add(p.code)
+      accepted.push(p)
+    }
     const mapped = accepted
       .filter((p) => p.exitDate === null || p.exitDate === undefined || p.exitDate >= (lastDate || ''))
       // 展示与提醒用「当前」止损位：SAR 会随价格移动，不能停留在建仓价
@@ -512,7 +610,9 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         // 入场时的止损（定仓与止盈都用它），当前止损单独给出（提醒用）
         const entryStop = p.stopPrice
         const curRow = lastRows.get(p.code)
-        const stopPrice = stopLevel(curRow, p, activeCfg)
+        const posStrategy = p.strategy || (p.channel === 'rebound' ? 'rebound' : 'breakout')
+        const posCfg = STRATEGIES[posStrategy]?.seriesCfg(activeCfg) || activeCfg
+        const stopPrice = stopLevel(curRow, p, posCfg)
         // 方向守卫：止损落在价格错误一侧时标记出来（提醒层会立即触发止损）
         const px = Number.isFinite(curRow?.c) && curRow.c > 0 ? curRow.c : NaN
         const stopBreached = Number.isFinite(px) && ((p.dir > 0 && stopPrice >= px) || (p.dir < 0 && stopPrice <= px))
@@ -525,37 +625,39 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         const backfilled = !!(bootDate && (p.entryDate || '') > bootDate) || state.backfilledKeys.has(backfillKey)
         if (backfilled) state.backfilledKeys.add(backfillKey)
         return {
-          ...p, stopPrice, entryStop, weightPct, multiplier: mult, riskPct: activeCfg.riskPct, lots: size?.lots ?? null,
+          ...p, strategy: posStrategy, stopPrice, entryStop, weightPct, multiplier: mult, riskPct: activeCfg.riskPct, lots: size?.lots ?? null,
           stopBreached, unverified: multipliers.unverified.has(varietyOf(p.code)),
           backfilled,
         }
       })
     const nonZero = mapped.filter((p) => p.lots !== 0)
     // 组合上限：按建仓时间从旧到新保留，超出名义/保证金/风险上限时剔除最新仓位
-    const limitNotional = equity > 0 ? (equity * activeCfg.maxNotionalPct) / 100 : Infinity
-    const limitMargin = equity > 0 ? (equity * activeCfg.maxMarginPct) / 100 : Infinity
-    const limitRisk = equity > 0 ? (equity * activeCfg.maxRiskPct) / 100 : Infinity
-    const ordered = nonZero.slice().sort((a, b) => ((a.entryDate || '') < (b.entryDate || '') ? -1 : 1))
-    const kept = []
-    const capRejected = []
-    const used = { notional: 0, margin: 0, risk: 0 }
-    for (const p of ordered) {
-      const lots = Number(p.lots) || 0
-      const mult = Number(p.multiplier) || 0
-      const notional = lots * Number(p.entryPrice) * mult
-      const risk = lots * Math.abs(Number(p.entryPrice) - Number(p.stopPrice)) * mult
-      const margin = (notional * (activeCfg.marginRatePct || 10)) / 100
-      if (lots > 0 && (used.notional + notional > limitNotional || used.margin + margin > limitMargin || used.risk + risk > limitRisk)) {
-        capRejected.push({
-          ...p,
-          capReason: `组合上限：名义 ${((used.notional + notional) / equity * 100).toFixed(0)}% / 保证金 ${((used.margin + margin) / equity * 100).toFixed(0)}% / 风险 ${((used.risk + risk) / equity * 100).toFixed(1)}%`,
-        })
-        continue
+    const manualExposure = (state.manual || []).map((p) => {
+      const mult = Number(p.multiplier) || multipliers.contracts[varietyOf(p.code)] || 0
+      const px = lastRows.get(p.code)?.c ?? p.entryPrice
+      return {
+        ...p, manual: true, lots: Number(p.lots) || 0, multiplier: mult,
+        entryRef: px, stop: p.stopPrice, sector: p.sector || (sectorOf ? sectorOf(p.code) : '其他'),
       }
-      kept.push(p)
-      used.notional += notional
-      used.margin += margin
-      used.risk += risk
+    })
+    const ordered = nonZero.slice().sort((a, b) => ((a.entryDate || '') < (b.entryDate || '') ? -1 : 1))
+    const admitted = admitExposure(ordered, manualExposure, activeCfg, equity)
+    const kept = admitted.accepted.filter((p) => !p.manual)
+    const capRejected = admitted.rejected
+    // 跳空穿越止损：日志只记一次，便于复核实际成交与理论止损的偏差
+    for (const p of all) {
+      if (!p.gap) continue
+      const key = `${p.code}|${p.entryDate}|${p.exitDate}`
+      if (state.gapLogged.has(key)) continue
+      state.gapLogged.add(key)
+      try {
+        journal?.write?.({
+          at: now().getTime(), type: 'trend', kind: 'gap', code: p.code, name: p.name,
+          dir: p.dir, price: p.exitPrice, level: 'strong',
+          text: `跳空穿越止损：${p.code} ${p.dir > 0 ? '多' : '空'} 止损 ${Number(p.stopPrice).toFixed(2)}，开盘成交 ${Number(p.exitPrice).toFixed(2)}`,
+          day: p.exitDate, entryDate: p.entryDate,
+        })
+      } catch { /* 日志失败不影响主流程 */ }
     }
     state.positions = kept
     state.capRejected = capRejected
@@ -568,11 +670,72 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     state.lastDate = lastDate
     // 平仓/反手任务只对「组合层真正持有」的品种出现；开仓任务保留（capped 在计划层）
     const held = new Set(state.positions.map((p) => p.code))
-    // 宿主任务与 CLI 同源：都过 buildPlan（并发/板块上限），不再把裸信号当任务
-    const openVars = state.positions.map((p) => ({ code: p.code, sector: p.sector, dir: p.dir }))
-    const plan = buildPlan(rawTasks, openVars, activeCfg)
-    state.tasks = [...plan.closes.filter((t) => held.has(t.code)), ...plan.accepted]
-    state.rejectedTasks = plan.rejected
+    // 单品种回放可能还持有“已被组合层拒绝”的旧仓，导致 planVariety 不再输出开仓任务。
+    // 当前真实组合没有该品种时，用最新 K 线的突破信号补一条开仓任务；C3 才能继续补仓。
+    const taskCodes = new Set(rawTasks.map((t) => t.code))
+    for (const [code, row] of lastRows) {
+      if (!enabled.includes('breakout')) break
+      if (held.has(code) || taskCodes.has(code)) continue
+      const dir = breakoutSignal(row, activeCfg)
+      if (!dir) continue
+      const sector = sectorOf ? sectorOf(code) : '其他'
+      const task = {
+        code, name: names.get(code) || code, sector, channel: 'main', strategy: 'breakout', action: 'open', dir,
+        reason: dir > 0 ? '通道突破做多' : '通道突破做空',
+        vr: row.vr, close: row.c, atrPct: row.atrPct,
+      }
+      const sized = sizeTask(task, row, activeCfg)
+      if (sized.lots !== 0) rawTasks.push(sized)
+    }
+
+    // 共享持仓/任务/确认：同品种多策略同向合并，反向视为策略冲突，不自动下单。
+    const heldByCode = new Map(state.positions.map((p) => [p.code, p]))
+    const merged = new Map()
+    const closeTasks = []
+    const strategyConflicts = []
+    for (const t of rawTasks) {
+      const owner = heldByCode.get(t.code)
+      if (t.action === 'close' || t.action === 'stopped') {
+        if (owner?.strategy && t.strategy && owner.strategy !== t.strategy) continue
+        if (!closeTasks.some((x) => x.code === t.code)) closeTasks.push(t)
+        continue
+      }
+      // 已持有共享仓位时，其他策略不能重复开仓；反手也只允许原策略执行。
+      if (owner && t.action === 'open') continue
+      if (t.action === 'reverse' && !enabled.includes(t.strategy) && !owner) continue
+      if (owner?.strategy && t.strategy && owner.strategy !== t.strategy) continue
+      const prev = merged.get(t.code)
+      if (!prev) {
+        merged.set(t.code, { ...t, strategies: t.strategy ? [t.strategy] : [] })
+        continue
+      }
+      if (prev.dir === t.dir) {
+        prev.strategies = Array.from(new Set([...(prev.strategies || []), ...(t.strategy ? [t.strategy] : [])]))
+        if ((Number(t.vr) || 0) > (Number(prev.vr) || 0)) {
+          const strategies = prev.strategies
+          Object.assign(prev, t, { strategies })
+        }
+        continue
+      }
+      strategyConflicts.push({
+        ...t,
+        reject: `策略冲突：${(prev.strategies || [prev.strategy]).join('/')} 看 ${prev.dir > 0 ? '多' : '空'}，${t.strategy || '策略'} 看 ${t.dir > 0 ? '多' : '空'}`,
+      })
+      merged.delete(t.code)
+    }
+    const plannedTasks = [...closeTasks, ...merged.values()]
+    // 宿主任务与 CLI 同源：都过 buildPlan（并发/板块上限），再统一过资金/手动仓准入
+    const openVars = [...state.positions, ...manualExposure].map((p) => ({ code: p.code, sector: p.sector, dir: p.dir }))
+    const plan = buildPlan(plannedTasks, openVars, activeCfg)
+    const capitalPlan = admitExposure(
+      plan.accepted.filter((t) => t.action === 'open'),
+      [...state.positions, ...manualExposure],
+      activeCfg,
+      equity,
+    )
+    const acceptedTasks = plan.accepted.filter((t) => t.action !== 'open' || capitalPlan.accepted.includes(t))
+    state.tasks = [...plan.closes.filter((t) => held.has(t.code)), ...acceptedTasks]
+    state.rejectedTasks = [...plan.rejected, ...strategyConflicts, ...capitalPlan.rejected]
     state.dirty = false
   }
 
@@ -614,6 +777,9 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
 
   function confirmSweep(day, ratioOf = () => 1) {
     const confirmed = []
+    const enabled = (Array.isArray(state.strategies) ? state.strategies : DEFAULT_STRATEGY_KEYS)
+    const canBreakout = enabled.includes('breakout')
+    const canRebound = enabled.includes('rebound')
     const noted = new Set(
       state.recent.filter((a) => a.day === day && a.kind === 'trigger').map((a) => a.code),
     )
@@ -638,9 +804,9 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const series = computeSeries(bars, activeCfg)
       if (!liquidityOk(series, activeCfg, v)) continue
       const row = series[series.length - 1]
-      const sig = breakoutSignal(row, activeCfg)
+      const sig = canBreakout ? breakoutSignal(row, activeCfg) : 0
       if (sig) {
-        const heldNow = state.positions.some((p) => p.code === code)
+        const heldNow = state.positions.some((p) => p.code === code) || (state.manual || []).some((p) => p.code === code)
         let accepted = true
         let reject = null
         if (heldNow && !accOpen.has(code)) {
@@ -665,17 +831,19 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const riskYuan = size?.lots && mult ? risk * mult * size.lots : null
       const riskPerLot = mult ? risk * mult : null
       const requiredEquity = riskPerLot && activeCfg.riskPct > 0 ? riskPerLot / (activeCfg.riskPct / 100) : null
+      const openTask = state.tasks.find((t) => t.code === code && (t.action === 'open' || t.action === 'reverse'))
       confirmed.push({
-        code, name, dir: sig, channel: 'main', close: row.c, closeMain: entryMain, vr: row.vr, multiplier: mult,
+        code, name, day, dir: sig, channel: 'main', strategy: 'breakout',
+        strategies: openTask?.strategies || ['breakout'], close: row.c, closeMain: entryMain, vr: row.vr, multiplier: mult,
         entryRef: entryMain, stop: estStop, tp, risk, riskYuan, estStop, ratio: r, lots: size?.lots ?? null,
         riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
         accepted, reject,
       })
-      } else if (noted.has(code)) {
+      } else if (canBreakout && noted.has(code)) {
         unconfirmed.push({ code, name, reason: whyNotConfirmed(row) })
       }
       // 辅2 反弹开仓不在 trigger 链里，但任务链会开仓，确认清单必须覆盖
-      if (!sig) {
+      if (!sig && canRebound) {
         const rbTask = state.tasks.find((t) => t.code === code && t.action === 'open' && t.channel === 'rebound')
         const rbRejected = (state.rejectedTasks || []).find((t) => t.code === code && t.channel === 'rebound')
         if (rbTask || rbRejected) {
@@ -696,7 +864,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             const riskPerLot = mult ? risk * mult : null
             const requiredEquity = riskPerLot && activeCfg.riskPct > 0 ? riskPerLot / (activeCfg.riskPct / 100) : null
             confirmed.push({
-              code, name, dir: sigR, channel: 'rebound', close: rowR.c, closeMain: entryMain, vr: rowR.vr,
+              code, name, day, dir: sigR, channel: 'rebound', strategy: 'rebound', strategies: ['rebound'], close: rowR.c, closeMain: entryMain, vr: rowR.vr,
               multiplier: mult, entryRef: entryMain, stop: estStop, tp, risk,
               riskYuan,
               riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
@@ -728,6 +896,16 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       state.confirmDay = null // 方案变了，确认手数要重算
       state.dirty = true
     }
+    if (opts.strategies != null) {
+      const raw = Array.isArray(opts.strategies) ? opts.strategies : String(opts.strategies).split(',')
+      const next = raw.map((s) => String(s).trim()).filter((s) => !!STRATEGIES[s])
+      const chosen = next.length ? Array.from(new Set(next)) : ['breakout']
+      if (chosen.join('|') !== (state.strategies || []).join('|')) {
+        state.strategies = chosen
+        state.confirmDay = null // 启用策略变了，共享确认要重算
+        state.dirty = true
+      }
+    }
     const prof = SIZING_PROFILES[state.profile] || SIZING_PROFILES.C1
     activeCfg = { ...TREND_DEFAULTS, ...prof }
     if (Number.isFinite(Number(opts.riskPct)) && Number(opts.riskPct) > 0) activeCfg.riskPct = Number(opts.riskPct)
@@ -747,14 +925,28 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const bars = state.bars[v]
       return !bars || bars[bars.length - 1].date < day
     })
+    // 收盘确认窗口：15:15 后若数据仍是 15:10 前的快照，强制补一次刷新，
+    // 避免 30 分钟节流把当日收盘分析拖到 15:30 之后。
+    const closeDay = closedTradingDay(now())
+    const closeSettledAt = closeDay ? Date.parse(`${closeDay}T15:10:00+08:00`) : NaN
+    const closeWindowAt = closeDay ? Date.parse(`${closeDay}T15:15:00+08:00`) : NaN
+    const closeMinutes = now().getHours() * 60 + now().getMinutes()
+    const cacheLastDate = state.lastDate || Object.values(state.bars).reduce(
+      (latest, bars) => (bars?.length && bars[bars.length - 1].date > (latest || '') ? bars[bars.length - 1].date : latest),
+      null,
+    )
+    const closeDataReady = cacheLastDate === closeDay && Number(state.updatedAt || 0) >= closeSettledAt
+    const forceCloseRefresh = closeMinutes >= 15 * 60 + 15 && closeMinutes < 21 * 60 &&
+      Number.isFinite(closeWindowAt) && now().getTime() >= closeWindowAt &&
+      closeDay !== null && !closeDataReady && now().getTime() - (state.closeRefreshAt || 0) >= 2 * 60 * 1000
     // 失败后退避：连续失败 1/2/3/4+ 次分别等 30m/1h/2h/4h（上限 6h）
     const waitMs = interval === Infinity ? Infinity : state.refreshFailures ? backoffMs(state.refreshFailures) : interval
     const due = Number.isFinite(waitMs) && now().getTime() - (state.refreshTriedAt || 0) >= waitMs
-    if (!paused && due && (stale || missing)) {
+    if (!paused && ((due && (stale || missing)) || forceCloseRefresh)) {
+      if (forceCloseRefresh) state.closeRefreshAt = now().getTime()
       state.refreshTriedAt = now().getTime()
-      const before = state.updatedAt
       await refreshDaily()
-      if (state.updatedAt !== before) {
+      if (state.lastRefreshOk === true) {
         state.refreshFailures = 0
         state.pausedUntil = 0
       } else {
@@ -767,13 +959,22 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     if (state.dirty || !state.levels.size) rebuild()
 
     let quotes = []
+    let quotesOk = false
     try {
       quotes = await fetchSnapshots(codes)
+      quotesOk = true
     } catch (err) {
       state.lastError = String(err?.message || err)
+      state.lastErrorSource = 'quotes'
+    }
+    if (quotesOk && state.lastErrorSource === 'quotes') {
+      state.lastError = null
+      state.lastErrorSource = null
     }
     const byCode = new Map(quotes.map((q) => [q.code, q]))
     const posByCode = new Map(state.positions.map((p) => [p.code, p]))
+    // 手动确认真实持仓也要参与止损/止盈提醒；同代码时以手动仓为准。
+    for (const p of state.manual) posByCode.set(p.code, { ...p, entryStop: p.stopPrice })
 
     // 主连/加权比价：用 前结算 / 加权前收盘 做锚点，把加权价位换算到主连
     const ratioOf = (code, day) => {
@@ -843,6 +1044,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       state.confirmPendingDay = null
     }
     // 补做最近一个已收盘交易日的确认；已确认过更晚的交易日就不回退
+    const skippedSignal = (code, day) => (state.skipped || []).includes(`${code}|${day}`)
     if (target && (!state.confirmDay || target > state.confirmDay)) {
       const settledAt = Date.parse(`${target}T15:10:00+08:00`)
       const withBars = codes.filter((c) => {
@@ -866,6 +1068,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         state.confirmWindow = entryWindowText(target, now())
         confirmSweep(target, ratioOf)
         for (const c of state.confirmed) {
+          if (skippedSignal(c.code, target)) continue
           const tail = c.accepted ? '，已过组合约束' : `，不开仓（${c.reject}）`
           const a = {
             id: `${c.code}-confirm-${target}`, kind: 'confirm', code: c.code, name: c.name,
@@ -878,7 +1081,6 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           if (!sentBefore && !state.seen.has(key)) {
             state.seen.add(key)
             alerts.push(a)
-            state.recent.push(a)
             try {
               journal?.write?.({ at, type: 'trend', kind: 'confirm', code: c.code, name: c.name, dir: a.dir, price: c.closeMain ?? c.close, level: a.level, text: a.text, day: target, dataDate: target, dataAt: state.updatedAt, close: c.close, ratio: c.ratio })
             } catch { /* 日志失败不影响提醒 */ }
@@ -909,7 +1111,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           code, name: lv.name, levels: lvMain, price: q.last,
           position: posMain,
           seen: state.seen, day, at, monitor: MONITOR_DEFAULTS,
-        })
+        }).filter((a) => !skippedSignal(code, a.day))
       for (const a of out) {
         alerts.push(a)
         try {
@@ -924,6 +1126,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     }
     // 0 手信号：只提醒，不进入持仓
     for (const z of state.zeroLots || []) {
+      if (skippedSignal(z.code, z.entryDate)) continue
       const key = `${z.code}|${z.entryDate}`
       if (state.zeroAlerted.has(key)) continue
       state.zeroAlerted.add(key)
@@ -933,20 +1136,33 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         text: `0 手信号：${z.channel === 'rebound' ? '辅2 暴跌反弹' : z.dir > 0 ? '突破 55 日高点' : '跌破 55 日低点'} ${z.entryDate}，${z.reason}，未开仓${z.backfilled ? '（补算）' : ''}`,
       }
       alerts.push(a)
-      state.recent.push(a)
       try {
-        journal?.write?.({ at, type: 'trend', kind: 'zero-lot', code: z.code, name: z.name, dir: a.dir, price: z.entryPrice, level: 'normal', text: a.text, day: a.day })
+        journal?.write?.({ at, type: 'trend', kind: 'zero-lot', code: z.code, name: z.name, dir: a.dir, price: z.entryPrice, level: 'normal', text: a.text, day: a.day, entryDate: z.entryDate })
       } catch { /* 日志失败不影响提醒 */ }
     }
     state.lastAlerts = alerts
     for (const a of alerts) state.recent.push({ at: a.at, kind: a.kind, code: a.code, name: a.name, dir: a.dir, price: a.price, text: a.text, day: a.day })
     if (state.recent.length > 50) state.recent = state.recent.slice(-50)
+    const skipDay = state.confirmDay || state.lastDate
+    const skippedToday = new Set(
+      (state.skipped || [])
+        .filter((key) => key.endsWith(`|${skipDay}`))
+        .map((key) => key.split('|')[0]),
+    )
+    const manualToday = new Set((state.manual || []).map((p) => p.code))
+    const expectedDay = closedTradingDay(now())
+    const dataStale = !!(expectedDay && state.lastDate && state.lastDate < expectedDay)
+    persistRuntime()
     return {
       ok: true,
       op: 'trend',
       at,
       date: state.lastDate,
+      dataSource: state.dataSource,
+      dataStale,
       since: state.startDate,
+      strategies: state.strategies,
+      strategyCatalog: Object.values(STRATEGIES).map((s) => ({ key: s.key, label: s.label, channel: s.channel })),
       state: alerts.length ? 'running' : 'idle',
       open: isMarketOpen(),
       alerts,
@@ -961,7 +1177,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       }),
       // 策略回放仓（不直接展示；只有用户手动确认的仓位才进入 positions）
       autoPositions: state.positions.map((p) => ({
-        code: p.code, name: p.name, sector: p.sector, dir: p.dir, channel: p.channel,
+        code: p.code, name: p.name, sector: p.sector, dir: p.dir, channel: p.channel, strategy: p.strategy,
         entryDate: p.entryDate, entryPrice: p.entryPrice, stopPrice: p.stopPrice,
         entryStop: p.entryStop, weightPct: p.weightPct, stopBreached: !!p.stopBreached,
         ratio: p.ratio, entryMain: p.entryMain, stopMain: p.stopMain,
@@ -973,15 +1189,19 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         entryPrice: p.entryPrice, exitDate: p.exitDate, exitPrice: p.exitPrice,
         lots: p.lots, pnlPct: p.pnlPct,
       })),
-      zeroLots: (state.zeroLots || []).map((p) => ({
-        code: p.code, name: p.name, sector: p.sector, dir: p.dir, channel: p.channel,
+      skipped: (state.skipped || []).slice(-200),
+      zeroLots: (state.zeroLots || []).filter((p) => !skippedToday.has(p.code) && !manualToday.has(p.code)).map((p) => ({
+        code: p.code, name: p.name, sector: p.sector, dir: p.dir, channel: p.channel, strategy: p.strategy,
         entryDate: p.entryDate, entryPrice: p.entryPrice, stopPrice: p.stopPrice,
         weightPct: p.weightPct, lots: 0, reason: p.reason, backfilled: !!p.backfilled,
       })),
       illiquid: state.illiquid || 0,
       historical: state.historical || 0,
-      tasks: state.tasks || [],
-      confirmed: state.confirmed,
+      tasks: (state.tasks || []).filter((t) => {
+        if (t.action !== 'open' && t.action !== 'reverse') return true
+        return !skippedToday.has(t.code) && !manualToday.has(t.code)
+      }),
+      confirmed: (state.confirmed || []).filter((c) => !skippedToday.has(c.code) && !manualToday.has(c.code)),
       unconfirmed: state.unconfirmed,
       confirmDay: state.confirmDay,
       confirmWindow: state.confirmWindow || null,
@@ -989,19 +1209,32 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       equity,
       profile: state.profile,
       profileLabel: (SIZING_PROFILES[state.profile] || SIZING_PROFILES.C1).label,
-      profiles: Object.values(SIZING_PROFILES).map((p) => ({
+      profiles: ['C1', 'C2', 'C3'].map((key) => SIZING_PROFILES[key]).filter(Boolean).map((p) => ({
         key: p.key, label: p.label, riskPct: p.riskPct, maxWeightPct: p.maxWeightPct,
+        maxPositions: p.maxPositions, maxSector: p.maxSector,
         maxNotionalPct: p.maxNotionalPct, maxMarginPct: p.maxMarginPct, maxRiskPct: p.maxRiskPct,
       })),
       capRejected: (state.capRejected || []).map((p) => ({
         code: p.code, name: p.name, dir: p.dir, entryDate: p.entryDate, lots: p.lots,
-        entryPrice: p.entryPrice, reason: p.capReason,
+        entryPrice: p.entryPrice, reason: p.reject || p.capReason,
       })),
       refreshFailures: state.refreshFailures || 0,
       refreshPausedUntil: state.pausedUntil || null,
       recent: state.recent.slice(-20),
       error: state.lastError,
     }
+  }
+
+  /** 用户选择“不买入”：只记录跳过，不进入持仓，也不影响策略回放 */
+  function manualSkip(input = {}) {
+    const code = String(input.code || '').toUpperCase()
+    const day = String(input.day || today())
+    if (!code) return { ok: false, error: '品种无效' }
+    const key = `${code}|${day}`
+    if (!state.skipped.includes(key)) state.skipped.push(key)
+    state.skipped = state.skipped.slice(-200)
+    saveManual()
+    return { ok: true, skipped: key }
   }
 
   /** 用户手动确认一笔真实持仓：只有这里写入的仓位才会进入「当前持仓」 */
@@ -1046,8 +1279,25 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     return { ok: true, closed }
   }
 
+  /** 清空策略回放的自动持仓：把监控起点重置到今天，旧仓视为历史，不碰手动真实持仓。 */
+  function resetStart(day = today()) {
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(String(day)) ? String(day) : today()
+    state.startDate = date
+    state.dirty = true
+    try {
+      fs.mkdirSync(path.dirname(startPath), { recursive: true })
+      fs.writeFileSync(startPath, JSON.stringify({
+        date,
+        note: `用户重置：清空 ${date} 及之前入场的策略持仓，只分析 ${date} 之后的信号`,
+      }, null, 2))
+    } catch (err) {
+      return { ok: false, error: `写入监控起点失败：${String(err?.message || err)}` }
+    }
+    return { ok: true, startDate: date }
+  }
+
   load()
   seedSeen()
   seedRecent()
-  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose }
+  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose, manualSkip, resetStart }
 }

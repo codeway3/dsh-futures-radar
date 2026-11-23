@@ -7,6 +7,7 @@
  *   node scripts/trend-scan.mjs --json          # 机器可读输出
  *   node scripts/trend-scan.mjs --date=2026-11-09
  *   node scripts/trend-scan.mjs --only=RB,M,Y   # 只扫指定品种
+ *   node scripts/trend-scan.mjs --profile=C3 --equity=500000 --strategies=breakout
  *
  * 数据：东方财富加权指数 159.<品种>fi（日线，成交量加权，无换月跳空）
  * 说明：加权指数不可交易，本脚本只出信号；成交价需在次日开盘按主连执行。
@@ -21,10 +22,10 @@ import { sectorOf } from '../sectors.js'
 import { defaultStartPath, defaultTrendCachePath } from '../trend-runtime.js'
 import {
   TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES,
-  computeSeries, planVariety, replaySeries, buildPlan, applyPortfolio, stopLevel, breakoutSignal, reboundSignal, liquidityOk, positionWeight,
+  computeSeries, planVariety, replaySeries, buildPlan, applyPortfolio, stopLevel, breakoutSignal, reboundSignal, liquidityOk, positionWeight, positionLots, admitExposure,
 } from '../trend.js'
 
-const CFG = { ...TREND_DEFAULTS, ...SIZING_PROFILES.C1 }
+let CFG = { ...TREND_DEFAULTS, ...SIZING_PROFILES.C1 }
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
@@ -33,13 +34,19 @@ const CONCURRENCY = 6
 const CFFEX = new Set(['IC', 'IF', 'IH', 'IM', 'T', 'TF', 'TL', 'TS'])
 
 function parseArgs(argv) {
-  const out = { json: false, date: null, only: null, begin: null, days: 900 }
+  const out = {
+    json: false, date: null, only: null, begin: null, days: 900,
+    profile: null, equity: null, strategies: null,
+  }
   for (const a of argv) {
     if (a === '--json') out.json = true
     else if (a.startsWith('--date=')) out.date = a.slice(7)
     else if (a.startsWith('--only=')) out.only = a.slice(7).split(',').map((s) => s.trim().toUpperCase()).filter(Boolean)
     else if (a.startsWith('--begin=')) out.begin = a.slice(8)
     else if (a.startsWith('--days=')) out.days = Number(a.slice(7)) || out.days
+    else if (a.startsWith('--profile=')) out.profile = a.slice(10).toUpperCase()
+    else if (a.startsWith('--equity=')) out.equity = Number(a.slice(9)) || null
+    else if (a.startsWith('--strategies=')) out.strategies = a.slice(13)
     else if (a === '--all') out.all = true
   }
   return out
@@ -89,6 +96,22 @@ const fmtPct = (x, d = 2) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFi
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
+  const profileKey = args.profile && SIZING_PROFILES[args.profile] ? args.profile : 'C1'
+  CFG = { ...TREND_DEFAULTS, ...SIZING_PROFILES[profileKey] }
+  const enabled = new Set(String(args.strategies || 'breakout,rebound').split(',').filter((k) => ['breakout', 'rebound'].includes(k)))
+  if (!enabled.size) { enabled.add('breakout'); enabled.add('rebound') }
+  const contracts = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/multipliers.json'), 'utf8')).contracts
+  const equity = args.equity || 1_000_000
+  const sizeTask = (t, row, cfg) => {
+    const mult = contracts[varietyOf(t.code)]
+    if (!mult || !t.dir) return { ...t, lots: null }
+    const stop = stopLevel(row, { dir: t.dir, entryPrice: row.c }, cfg)
+    const size = positionLots({
+      entryPrice: row.c, stopPrice: stop, equity,
+      riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct, multiplier: mult,
+    })
+    return { ...t, lots: size?.lots ?? null, entryRef: row.c, stop, multiplier: mult }
+  }
   const catalog = JSON.parse(fs.readFileSync(path.join(ROOT, 'data/catalog.json'), 'utf8'))
   const tracked = catalog.filter((c) => c.liquid !== false)
   const target = args.only
@@ -157,27 +180,41 @@ async function main() {
     lastDate = series[series.length - 1].date
 
     const main = replaySeries(series, { cfg: CFG, signalFn: (s, i) => breakoutSignal(s[i], CFG), sector })
+    if (enabled.has('breakout')) {
     for (const t of main.trades) {
       allPositions.push({ code: item.c.code, name, sector, dir: t.dir, channel: 'main', entryDate: t.entryDate, exitDate: t.exitDate, entryPrice: t.entryPrice, exitPrice: t.exitPrice, pnlPct: t.pnlPct, exitReason: t.exitReason })
     }
     if (main.pos) {
       const st = stopLevel(series[series.length - 1], main.pos, CFG)
-      allPositions.push({ code: item.c.code, name, sector, dir: main.pos.dir, channel: 'main', entryDate: main.pos.entryDate, exitDate: null, entryPrice: main.pos.entryPrice, pnlPct: ((series[series.length - 1].c / main.pos.entryPrice) - 1) * 100 * main.pos.dir, exitReason: null, stopPrice: st, weightPct: positionWeight(main.pos.entryPrice, main.pos.stopPrice, { riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct }).weightPct })
+      const multM = contracts[varietyOf(item.c.code)] || null
+      const sizeM = multM ? positionLots({ entryPrice: main.pos.entryPrice, stopPrice: st, equity, riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct, multiplier: multM }) : null
+      allPositions.push({ code: item.c.code, name, sector, dir: main.pos.dir, channel: 'main', entryDate: main.pos.entryDate, exitDate: null, entryPrice: main.pos.entryPrice, pnlPct: ((series[series.length - 1].c / main.pos.entryPrice) - 1) * 100 * main.pos.dir, exitReason: null, stopPrice: st, weightPct: positionWeight(main.pos.entryPrice, main.pos.stopPrice, { riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct }).weightPct, lots: sizeM?.lots ?? null, multiplier: multM })
     }
     const task = planVariety(series, { cfg: CFG, channel: 'main', sector })
-    if (task) todayTasks.push({ ...task, code: item.c.code, var: item.v, name, channel: 'main' })
+    if (task) {
+      const sized = sizeTask({ ...task, code: item.c.code, var: item.v, name, channel: 'main' }, series[series.length - 1], CFG)
+      todayTasks.push(sized)
+    }
+    }
 
     const seriesR = computeSeries(item.bars, REBOUND_CONFIG)
+    if (enabled.has('rebound')) {
     const rb = replaySeries(seriesR, { cfg: REBOUND_CONFIG, signalFn: (s, i) => reboundSignal(s, i, REBOUND_CONFIG), sector })
     for (const t of rb.trades) {
       allPositions.push({ code: item.c.code, name, sector, dir: t.dir, channel: 'rebound', entryDate: t.entryDate, exitDate: t.exitDate, entryPrice: t.entryPrice, exitPrice: t.exitPrice, pnlPct: t.pnlPct, exitReason: t.exitReason })
     }
     if (rb.pos) {
       const stR = stopLevel(seriesR[seriesR.length - 1], rb.pos, REBOUND_CONFIG)
-      allPositions.push({ code: item.c.code, name, sector, dir: rb.pos.dir, channel: 'rebound', entryDate: rb.pos.entryDate, exitDate: null, entryPrice: rb.pos.entryPrice, pnlPct: ((seriesR[seriesR.length - 1].c / rb.pos.entryPrice) - 1) * 100 * rb.pos.dir, exitReason: null, stopPrice: stR, weightPct: positionWeight(rb.pos.entryPrice, rb.pos.stopPrice, { riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct }).weightPct })
+      const multR = contracts[varietyOf(item.c.code)] || null
+      const sizeR = multR ? positionLots({ entryPrice: rb.pos.entryPrice, stopPrice: stR, equity, riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct, multiplier: multR }) : null
+      allPositions.push({ code: item.c.code, name, sector, dir: rb.pos.dir, channel: 'rebound', entryDate: rb.pos.entryDate, exitDate: null, entryPrice: rb.pos.entryPrice, pnlPct: ((seriesR[seriesR.length - 1].c / rb.pos.entryPrice) - 1) * 100 * rb.pos.dir, exitReason: null, stopPrice: stR, weightPct: positionWeight(rb.pos.entryPrice, rb.pos.stopPrice, { riskPct: CFG.riskPct, maxWeightPct: CFG.maxWeightPct }).weightPct, lots: sizeR?.lots ?? null, multiplier: multR })
     }
     const taskR = planVariety(seriesR, { cfg: REBOUND_CONFIG, channel: 'rebound', sector })
-    if (taskR) todayTasks.push({ ...taskR, code: item.c.code, var: item.v, name, channel: 'rebound' })
+    if (taskR) {
+      const sized = sizeTask({ ...taskR, code: item.c.code, var: item.v, name, channel: 'rebound' }, seriesR[seriesR.length - 1], REBOUND_CONFIG)
+      todayTasks.push(sized)
+    }
+    }
   }
 
   // 2) 组合层回放：只有被接受的仓位才真实存在
@@ -196,6 +233,9 @@ async function main() {
   // 3) 明日任务：只保留被接受持仓的平仓/反手 + 通过风控的新开仓
   const openVars = openPositions.map((p) => ({ code: p.code, sector: p.sector, dir: p.dir }))
   const plan = buildPlan(todayTasks, openVars, CFG)
+  const capital = admitExposure(plan.accepted.filter((t) => t.action === 'open'), openPositions, CFG, equity)
+  const acceptedTasks = plan.accepted.filter((t) => t.action !== 'open' || capital.accepted.includes(t))
+  const rejectedTasks = [...plan.rejected, ...capital.rejected]
   // 只保留真实持仓的平仓任务（信号持仓可能被组合层拒绝过）
   const closes = plan.closes.filter((t) => heldCodes.has(t.code))
 
@@ -204,18 +244,21 @@ async function main() {
       date: lastDate,
       scanned: ok.length,
       source: usedCache ? 'cache' : 'live',
+      profile: profileKey,
+      strategies: [...enabled],
+      equity: args.equity || null,
       failed: failed.map((f) => ({ code: f.c.code, error: f.error })),
       openPositions,
       closes,
-      accepted: plan.accepted,
-      rejected: plan.rejected,
+      accepted: acceptedTasks,
+      rejected: rejectedTasks,
     }, null, 2))
     return
   }
 
   const dirLabel = (d) => (d > 0 ? '多' : '空')
   console.log('')
-  console.log(`  趋势雷达 · 盘后扫描   数据截止 ${lastDate}   品种 ${ok.length}/${fetched.length}`)
+  console.log(`  趋势雷达 · 盘后扫描   数据截止 ${lastDate}   品种 ${ok.length}/${fetched.length}   方案 ${profileKey}   策略 ${[...enabled].join(',')}`)
   if (failed.length) console.log(`  跳过：${failed.map((f) => `${f.c.code}(${f.error})`).join('  ')}`)
   if (illiquid.length) console.log(`  流动性不足（均量<${CFG.minVol20}）不监控：${illiquid.join(' ')}`)
   console.log('')
@@ -237,13 +280,13 @@ async function main() {
     reverse: (t) => `[反手${dirLabel(t.dir)}] ${t.code} ${t.name} 平${dirLabel(t.from)}开${dirLabel(t.dir)}  量比 ${Number(t.vr).toFixed(2)}`,
   }
   const line = (t) => (act[t.action] ? act[t.action](t) : `[${t.action}] ${t.code} ${t.name}  ${t.reason}`)
-  if (!closes.length && !plan.accepted.length) console.log('    （无）')
+  if (!closes.length && !acceptedTasks.length) console.log('    （无）')
   for (const t of closes) console.log(`    ${line(t)}`)
-  for (const t of plan.accepted) console.log(`    ${line(t)}`)
-  if (plan.rejected.length) {
+  for (const t of acceptedTasks) console.log(`    ${line(t)}`)
+  if (rejectedTasks.length) {
     console.log('')
     console.log('  ── 风控拦截 ──')
-    for (const t of plan.rejected) console.log(`    ${t.code.padEnd(7)} ${String(t.name).padEnd(10)} ${t.reject}${t.vr ? `（量比 ${Number(t.vr).toFixed(2)}）` : ''}`)
+    for (const t of rejectedTasks) console.log(`    ${t.code.padEnd(7)} ${String(t.name).padEnd(10)} ${t.reject}${t.vr ? `（量比 ${Number(t.vr).toFixed(2)}）` : ''}`)
   }
   console.log('')
   if (usedCache) console.log('  ⚠ 上游请求失败，已降级使用本地缓存日线；结果可能滞后，请以宿主刷新后的数据为准。')

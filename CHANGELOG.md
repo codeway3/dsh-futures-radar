@@ -2,6 +2,39 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.2 — 2026-11-23
+
+### Added
+
+- Parallel strategies (`breakout` / `rebound`) sharing one account, position set, task list and
+  confirmation list; opposite signals on the same variety are reported as strategy conflicts.
+- `admitExposure()` as one admission path for concurrency, sector, notional, margin and risk.
+  Manual real positions now consume the same limits as strategy positions.
+- `dataSource` / `dataStale` in the API and the status badges.
+- `gap` journal entries when a stop is crossed at the open.
+- Regression coverage for zero-lot restart dedupe and gap-stop replay.
+
+### Changed
+
+- CLI accepts `--profile`, `--equity` and `--strategies`; tomorrow's tasks are capital-checked.
+- Data is single-source: when EastMoney fails, the cached weighted history is kept and marked stale;
+  Sina main-continuous bars are no longer appended to the weighted series.
+- README backtest numbers now come from `scripts/backtest-profiles.mjs`; the orphan C1 approximation
+  table was removed.
+
+### Fixed
+
+- Skipped signals no longer produce confirm/trigger/zero-lot alerts, while close/stopped tasks remain
+  visible.
+- `zeroAlerted` is persisted and seeded so a rebuilt runtime does not re-send the same zero-lot signal.
+- Duplicate entries in the recent-alert list were removed.
+- Manual positions block same-variety strategy entries and are shown as the active exposure.
+- `capRejected` keeps the concrete rejection reason in the panel.
+
+### Tests
+
+- 30 strategy tests and 38 alert/runtime tests.
+
 ## 0.1.1 — 2026-11-19
 
 ### Added

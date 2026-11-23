@@ -9,7 +9,7 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { TREND_DEFAULTS, computeSeries } from '../trend.js'
+import { TREND_DEFAULTS, computeSeries, admitExposure } from '../trend.js'
 import { tradingDayOf, entryWindowText, mergeBars } from '../trend-runtime.js'
 import {
   buildMonitorLevels, takeProfitPrice, evaluateOne, evaluateTicks, MONITOR_DEFAULTS,
@@ -57,6 +57,19 @@ test('buildMonitorLevels：给出触发位与趋势方向', () => {
   assert.equal(lv.trendUp, true)
   assert.equal(lv.trendDown, false)
   assert.ok(lv.triggerUp <= last.c, '上涨序列里 55 日高点应低于现价')
+})
+
+test('admitExposure：手动仓占用资金/并发额度', () => {
+  const cfg = {
+    ...TREND_DEFAULTS, maxPositions: 8, maxSector: 3,
+    maxNotionalPct: 100, maxMarginPct: 100, maxRiskPct: 100, marginRatePct: 10,
+  }
+  const manual = [{ code: 'CU0', sector: '有色', lots: 1, multiplier: 5, entryRef: 80000, stop: 79000 }]
+  const auto = [{ code: 'AL0', sector: '有色', lots: 1, multiplier: 5, entryRef: 20000, stop: 19000 }]
+  const out = admitExposure(auto, manual, cfg, 100000)
+  assert.equal(out.accepted.length, 1, '手动仓应保留')
+  assert.equal(out.rejected.length, 1, '超过资金的自动仓应被拒绝')
+  assert.match(out.rejected[0].reject, /组合上限/)
 })
 
 test('takeProfitPrice：多头 2R / 空头 2R', () => {
@@ -561,7 +574,57 @@ await testAsync('runtime：权益变更跨交易日不重复推确认，且价�
   assert.equal(b2.confirmed[0].entryRef, firstPrice, '重扫必须复用首次确认的比价锚点')
 })
 
-test('runtime：日志 ratio 优先，旧价格反推不覆盖已有锚点', async () => {
+await testAsync('runtime：不买入跳过按交易日持久化', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-skip-'))
+  const manualFile = path.join(tmp, 'manual-positions.json')
+  const opts = {
+    codes: [], catalogByCode: new Map(), sectorOf: () => '油脂',
+    fetchSnapshots: async () => [], fetchBars: async () => [],
+    cacheFile: path.join(tmp, 'cache.json'),
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+    manualFile,
+  }
+  const rt = createTrendRuntime(opts)
+  const res = rt.manualSkip({ code: 'AG0', day: '2026-11-20' })
+  assert.equal(res.ok, true)
+  assert.deepEqual(rt.state.skipped, ['AG0|2026-11-20'])
+  const reloaded = createTrendRuntime(opts)
+  assert.deepEqual(reloaded.state.skipped, ['AG0|2026-11-20'], '重启后跳过记录不能丢')
+  reloaded.manualSkip({ code: 'AG0', day: '2026-11-21' })
+  assert.equal(reloaded.state.skipped.length, 2, '不同交易日互不影响')
+  assert.equal(reloaded.manualSkip({ code: '' }).ok, false, '空代码应拒绝')
+})
+
+await testAsync('runtime：重置策略起点会持久化为空仓起点', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-reset-'))
+  const startFile = path.join(tmp, 'start.json')
+  const rt = createTrendRuntime({
+    codes: [], catalogByCode: new Map(), sectorOf: () => '油脂',
+    fetchSnapshots: async () => [], fetchBars: async () => [],
+    cacheFile: path.join(tmp, 'cache.json'),
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile,
+    manualFile: path.join(tmp, 'manual.json'),
+  })
+  const res = rt.resetStart('2026-11-20')
+  assert.equal(res.ok, true)
+  assert.equal(rt.state.startDate, '2026-11-20')
+  assert.equal(JSON.parse(fs.readFileSync(startFile, 'utf8')).date, '2026-11-20')
+  const reloaded = createTrendRuntime({
+    codes: [], catalogByCode: new Map(), sectorOf: () => '油脂',
+    fetchSnapshots: async () => [], fetchBars: async () => [],
+    cacheFile: path.join(tmp, 'cache2.json'),
+    suppressFile: path.join(tmp, 'suppress2.json'),
+    startFile,
+    manualFile: path.join(tmp, 'manual2.json'),
+  })
+  assert.equal(reloaded.state.startDate, '2026-11-20', '重启后重置日期仍生效')
+})
+
+await testAsync('runtime：日志 ratio 优先，旧价格反推不覆盖已有锚点', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-ratio-seed-'))
   const day = '2026-11-11'
@@ -608,7 +671,7 @@ test('mergeBars：同日覆盖、按日期排序', () => {
   assert.equal(m[1].c, 3, '同日应被新值覆盖')
 })
 
-test('runtime：增量刷新只拉最近 30 天', async () => {
+await testAsync('runtime：增量刷新只拉最近 30 天', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt11-'))
   const file = path.join(tmp, 'cache.json')
@@ -648,7 +711,7 @@ test('runtime：增量刷新只拉最近 30 天', async () => {
   assert.equal(body.date, '2026-11-13')
 })
 
-test('runtime：周末已确认后不再刷新日线', async () => {
+await testAsync('runtime：周末已确认后不再刷新日线', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt12-'))
   const file = path.join(tmp, 'cache.json')
@@ -683,7 +746,7 @@ test('runtime：周末已确认后不再刷新日线', async () => {
   assert.equal(sat.confirmDay, '2026-11-13', '确认日不应变化')
 })
 
-test('runtime：盘中刷新间隔为 2 小时', async () => {
+await testAsync('runtime：盘中刷新间隔为 2 小时', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt14-'))
   const file = path.join(tmp, 'cache.json')
@@ -716,7 +779,7 @@ test('runtime：盘中刷新间隔为 2 小时', async () => {
   assert.equal(calls, 1, '满 2 小时应刷新一次')
 })
 
-test('runtime：刷新失败后按退避间隔重试', async () => {
+await testAsync('runtime：刷新失败后按退避间隔重试', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt13-'))
   const file = path.join(tmp, 'cache.json')
@@ -755,7 +818,7 @@ test('runtime：刷新失败后按退避间隔重试', async () => {
   assert.equal(calls, 2, '30 分钟后应再试一次')
 })
 
-test('runtime：连续失败 3 次后熔断 6 小时', async () => {
+await testAsync('runtime：连续失败 3 次后熔断 6 小时', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt15-'))
   const file = path.join(tmp, 'cache.json')
@@ -797,7 +860,7 @@ test('runtime：连续失败 3 次后熔断 6 小时', async () => {
   assert.equal(calls, 4, '熔断结束后应再试一次')
 })
 
-test('runtime：刷新成功后清除失败计数与熔断', async () => {
+await testAsync('runtime：刷新成功后清除失败计数与熔断', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt16-'))
   const file = path.join(tmp, 'cache.json')
@@ -898,6 +961,94 @@ await testAsync('runtime：0 手信号只提醒、不进入持仓', async () => 
   assert.equal(body.zeroLots.length, 1)
   assert.match(body.zeroLots[0].reason, /装不下 1 手/)
   assert.ok(body.alerts.some((a) => a.kind === 'zero-lot'), '应产生 0 手提醒')
+})
+
+await testAsync('runtime：0 手提醒跨重启不重复', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-zero-'))
+  const file = path.join(tmp, 'cache.json')
+  const n = 140
+  const closes = []
+  for (let i = 0; i < n; i++) closes.push(i < 120 ? 100 + 0.05 * (i % 7) : 100 * Math.pow(1.01, i - 119))
+  const end = new Date('2026-11-19')
+  const bars = closes.map((c, i) => {
+    const d = new Date(end); d.setDate(d.getDate() - (n - 1 - i))
+    const o = i ? closes[i - 1] : c
+    return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.3, l: Math.min(o, c) - 0.3, v: i >= 120 ? 6000 : 1000 }
+  })
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-19T16:00:00+08:00').getTime(), bars: { RB: bars } }))
+  const make = () => createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [{ code: 'RB0', last: closes[n - 1], quoteAt: new Date('2026-11-19T16:00:00+08:00').getTime() }],
+    fetchBars: async () => bars,
+    now: () => new Date('2026-11-19T16:00:00+08:00'),
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const rt1 = make()
+  const body1 = await rt1.tick({ equity: 1000 })
+  assert.ok(body1.alerts.some((a) => a.kind === 'zero-lot'), '第一次应产生 0 手提醒')
+  const rt2 = make()
+  const body2 = await rt2.tick({ equity: 1000 })
+  assert.equal(body2.alerts.filter((a) => a.kind === 'zero-lot').length, 0, '重启后同一 0 手信号不应重推')
+})
+
+await testAsync('runtime：手动仓占用组合风险并阻止同品种自动开仓', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-manual-risk-'))
+  const file = path.join(tmp, 'cache.json')
+  const bars = mkBars(rising())
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: Date.now(), bars: { RB: bars } }))
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [{ code: 'RB0', last: bars[bars.length - 1].c, quoteAt: Date.now() }],
+    fetchBars: async () => bars,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const px = bars[bars.length - 1].c
+  const opened = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.9, lots: 500 })
+  assert.equal(opened.ok, true)
+  const body = await rt.tick({ equity: 100000 })
+  assert.equal(body.positions.length, 1, '手动仓应保留')
+  assert.equal(body.autoPositions.length, 0, '手动仓已占用同品种暴露，自动仓不应重复')
+  assert.ok((body.tasks || []).every((t) => t.code !== 'RB0' || t.action === 'close'), '不应再生成同品种自动开仓任务')
+})
+
+await testAsync('runtime：多策略开关与共享任务标签', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-multi-'))
+  const file = path.join(tmp, 'cache.json')
+  const bars = mkBars(rising())
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: Date.now(), bars: { RB: bars } }))
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [{ code: 'RB0', last: bars[bars.length - 1].c, quoteAt: Date.now() }],
+    fetchBars: async () => bars,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const both = await rt.tick({ equity: 1000000, strategies: 'breakout,rebound' })
+  assert.deepEqual(both.strategies, ['breakout', 'rebound'])
+  assert.ok(both.strategyCatalog.some((s) => s.key === 'breakout'))
+  assert.ok((both.tasks || []).every((t) => ['breakout', 'rebound'].includes(t.strategy)), '共享任务应带策略标签')
+  const heldBefore = (both.autoPositions || []).length
+  const onlyRebound = await rt.tick({ equity: 1000000, strategies: 'rebound' })
+  assert.deepEqual(onlyRebound.strategies, ['rebound'])
+  assert.equal((onlyRebound.autoPositions || []).length, heldBefore, '关闭 breakout 不能丢掉已有共享持仓')
+  assert.ok((onlyRebound.tasks || []).every((t) => t.strategy === 'rebound' || t.action !== 'open'), '关闭后不能再开 breakout 新仓')
 })
 
 console.log('')

@@ -1,6 +1,6 @@
 {
   "name": "dsh-futures-radar",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DSH 插件：期货趋势雷达，基于加权指数的日线突破策略（临近/触发/止盈止损提醒，落盘复盘）",
   "keywords": [
     "dsh",
@@ -48,12 +48,22 @@
     "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE",
-    "docs/trend-strategy.md"
+    "docs/trend-strategy.md",
+    "docs/pa-strategy.md",
+    "docs/xs-momentum.md",
+    "docs/atr-reversion.md",
+    "docs/pairs.md"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check scripts/trend-scan.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs",
+    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check scripts/trend-scan.mjs && node --check scripts/backtest-profiles.mjs && node --check scripts/backtest-pa.mjs && node --check scripts/backtest-xs-momentum.mjs && node --check scripts/backtest-atr-reversion.mjs && node --check scripts/backtest-pairs.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs",
     "selftest": "node scripts/selftest-trend.mjs && node scripts/selftest-trend-monitor.mjs",
     "trend": "node scripts/trend-scan.mjs",
+    "backtest": "node scripts/backtest-profiles.mjs",
+    "backtest:c3": "node scripts/backtest-profiles.mjs --profile=C3",
+    "backtest:pa": "node scripts/backtest-pa.mjs --profile=C3",
+    "backtest:xs": "node scripts/backtest-xs-momentum.mjs",
+    "backtest:atr": "node scripts/backtest-atr-reversion.mjs",
+    "backtest:pairs": "node scripts/backtest-pairs.mjs",
     "selftest:trend": "node scripts/selftest-trend.mjs",
     "selftest:trend:monitor": "node scripts/selftest-trend-monitor.mjs"
   },

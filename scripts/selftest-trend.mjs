@@ -8,7 +8,7 @@
  */
 import assert from 'node:assert'
 import {
-  TREND_DEFAULTS, REBOUND_CONFIG, computeSeries, breakoutSignal, reboundSignal,
+  TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, computeSeries, breakoutSignal, reboundSignal,
   stopHit, closeExit, replaySeries, planVariety, buildPlan, ema,
   sarSeries, stopLevel, positionWeight, positionLots, avgVolume, liquidityOk,
 } from '../trend.js'
@@ -132,6 +132,19 @@ test('replaySeries：盘中止损按止损价成交', () => {
   const { trades } = replaySeries(s, { cfg: TREND_DEFAULTS, signalFn: (_s, i) => (i === fireAt ? 1 : 0) })
   assert.equal(trades.length, 1)
   assert.equal(trades[0].exitReason, 'stop')
+})
+
+test('replaySeries：跳空穿越止损标记 gap', () => {
+  const s = computeSeries(mkBars(risingSeries(130)), TREND_DEFAULTS)
+  const fireAt = 100
+  const first = replaySeries(s, { cfg: TREND_DEFAULTS, signalFn: (_s, i) => (i === fireAt ? 1 : 0) })
+  assert.ok(first.pos, '应先持有仓位')
+  const stop = first.pos.stopPrice
+  s[fireAt + 3] = { ...s[fireAt + 3], o: stop - 2, h: stop + 1, l: stop - 4, c: stop - 1 }
+  const { trades } = replaySeries(s, { cfg: TREND_DEFAULTS, signalFn: (_s, i) => (i === fireAt ? 1 : 0) })
+  assert.equal(trades[0].exitReason, 'stop')
+  assert.equal(trades[0].gap, true)
+  assert.ok(Math.abs(trades[0].exitPrice - (stop - 2)) < 1e-9)
 })
 
 test('replaySeries：持有到期强制平仓（非最后一根）', () => {
@@ -265,6 +278,16 @@ test('positionLots：按权益与止损距离算手数', () => {
   // 参数缺失 → null
   assert.equal(positionLots({ entryPrice: 100, stopPrice: 95, equity: 0, multiplier: 10 }), null)
   assert.equal(positionLots({ entryPrice: 100, stopPrice: 95, equity: 1000000 }), null)
+})
+
+test('SIZING_PROFILES：C3 在 50 万可开 1 手铜，C1 不可', () => {
+  const args = { entryPrice: 93220, stopPrice: 95710, equity: 500000, multiplier: 5 }
+  const c1 = positionLots({ ...args, riskPct: SIZING_PROFILES.C1.riskPct, maxWeightPct: SIZING_PROFILES.C1.maxWeightPct })
+  const c3 = positionLots({ ...args, riskPct: SIZING_PROFILES.C3.riskPct, maxWeightPct: SIZING_PROFILES.C3.maxWeightPct })
+  assert.equal(c1.lots, 0)
+  assert.equal(c3.lots, 1)
+  assert.equal(SIZING_PROFILES.C3.riskPct, 2.5)
+  assert.equal(SIZING_PROFILES.C3.maxWeightPct, 100)
 })
 
 test('stopHit：sar_floor 下盘中跌破 SAR 即触发', () => {

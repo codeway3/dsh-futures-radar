@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     const DEFAULT_CFG = {
       equity: 1_000_000,
       profile: 'C1',
+      strategies: 'breakout,rebound',
       watch: '',
       exclude: '',
       pauseUntil: 0,
@@ -242,7 +243,11 @@ window.__ModuleLoader__.load({
       confirmed: [],
       unconfirmed: [],
       date: null,
+      dataSource: 'weighted',
+      dataStale: false,
       since: null,
+      strategies: ['breakout', 'rebound'],
+      strategyCatalog: [],
       historical: 0,
       confirmDay: null,
       confirmWindow: null,
@@ -274,6 +279,7 @@ window.__ModuleLoader__.load({
         cfg.exclude ? 'exclude=' + encodeURIComponent(cfg.exclude) : '',
         cfg.equity ? 'equity=' + encodeURIComponent(cfg.equity) : '',
         cfg.profile ? 'profile=' + encodeURIComponent(cfg.profile) : '',
+        cfg.strategies ? 'strategies=' + encodeURIComponent(cfg.strategies) : '',
       ]
         .filter(Boolean)
         .join('&')
@@ -298,12 +304,16 @@ window.__ModuleLoader__.load({
           confirmed: Array.isArray(json.confirmed) ? json.confirmed : [],
           unconfirmed: Array.isArray(json.unconfirmed) ? json.unconfirmed : [],
           date: json.date || null,
+          dataSource: json.dataSource || 'weighted',
+          dataStale: !!json.dataStale,
           since: json.since || null,
           historical: Number(json.historical) || 0,
           confirmDay: json.confirmDay || null,
           confirmWindow: json.confirmWindow || null,
           confirmPending: !!json.confirmPending,
           profiles: Array.isArray(json.profiles) ? json.profiles : [],
+          strategies: Array.isArray(json.strategies) ? json.strategies : [],
+          strategyCatalog: Array.isArray(json.strategyCatalog) ? json.strategyCatalog : [],
           capRejected: Array.isArray(json.capRejected) ? json.capRejected : [],
           closedManual: Array.isArray(json.closedManual) ? json.closedManual : [],
           refreshFailures: Number(json.refreshFailures) || 0,
@@ -334,7 +344,7 @@ window.__ModuleLoader__.load({
       const [, force] = useReducer((x) => x + 1, 0)
       const token = useRef(null)
       if (!token.current) token.current = Symbol('radar-sub')
-      const dep = [active, cfg.watch, cfg.exclude, cfg.equity, cfg.profile].join('|')
+      const dep = [active, cfg.watch, cfg.exclude, cfg.equity, cfg.profile, cfg.strategies].join('|')
 
       useEffect(() => {
         radar.subs.add(force)
@@ -357,6 +367,7 @@ window.__ModuleLoader__.load({
             exclude: cfg.exclude,
             equity: cfg.equity,
             profile: cfg.profile,
+            strategies: cfg.strategies,
           })
         } else {
           radar.wanted.delete(token.current)
@@ -545,6 +556,8 @@ window.__ModuleLoader__.load({
       .frr-savebar{grid-column:1/-1;display:flex;align-items:center;gap:8px;padding-top:2px}
       .frr-primary{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.14)) !important;
         color:var(--dsw-alias-label-primary,#e6e8eb) !important;border-color:var(--dsw-alias-border-l1,rgba(255,255,255,.28)) !important}
+      .frr-skip{opacity:.8}
+      .frr-skip:hover{opacity:1;color:var(--dsw-alias-label-primary,#e6e8eb) !important}
       .frr-savebar button:disabled{opacity:.45;cursor:not-allowed}
       .frr-manual-list{display:flex;flex-direction:column;gap:8px}
       .frr-manual{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:8px;
@@ -825,34 +838,56 @@ window.__ModuleLoader__.load({
       const [excludeDraft, setExcludeDraft] = useState(cfg.exclude || '')
       const [equityDraft, setEquityDraft] = useState(cfg.equity ? String(cfg.equity) : '')
       const [profileDraft, setProfileDraft] = useState(cfg.profile || 'C1')
+      const [strategyDraft, setStrategyDraft] = useState(cfg.strategies || 'breakout,rebound')
       const [manualDrafts, setManualDrafts] = useState({})
       const [manualMsg, setManualMsg] = useState('')
+      const [resetMsg, setResetMsg] = useState('')
+      const [skippedLocal, setSkippedLocal] = useState([])
       const [varieties, setVarieties] = useState([])
 
       // 配置只改草稿，点“保存配置”才写入；权益输入不再失焦提交
       useEffect(() => {
         setEquityDraft(cfg.equity ? String(cfg.equity) : '')
         setProfileDraft(cfg.profile || 'C1')
+        setStrategyDraft(cfg.strategies || 'breakout,rebound')
         setWatchDraft(cfg.watch || '')
         setExcludeDraft(cfg.exclude || '')
-      }, [cfg.equity, cfg.profile, cfg.watch, cfg.exclude])
+      }, [cfg.equity, cfg.profile, cfg.strategies, cfg.watch, cfg.exclude])
 
       const normalized = (v) => String(v ?? '').trim()
       const cfgDirty = Number(equityDraft) !== Number(cfg.equity || 0) ||
         profileDraft !== (cfg.profile || 'C1') ||
+        strategyDraft !== (cfg.strategies || 'breakout,rebound') ||
         normalized(watchDraft) !== normalized(cfg.watch) ||
         normalized(excludeDraft) !== normalized(cfg.exclude)
       const saveCfg = () => writeCfg({
         equity: Number(equityDraft) || 0,
         profile: profileDraft,
+        strategies: strategyDraft || 'breakout',
         watch: normalized(watchDraft),
         exclude: normalized(excludeDraft),
       })
       const resetCfgDrafts = () => {
         setEquityDraft(cfg.equity ? String(cfg.equity) : '')
         setProfileDraft(cfg.profile || 'C1')
+        setStrategyDraft(cfg.strategies || 'breakout,rebound')
         setWatchDraft(cfg.watch || '')
         setExcludeDraft(cfg.exclude || '')
+      }
+      const resetPositions = async () => {
+        const ok = window.confirm('清空策略回放的自动持仓，并把监控起点重置为今天？\n\n手动确认的真实持仓不会受影响；已确认的历史记录也会保留。')
+        if (!ok) return
+        setResetMsg('正在重置…')
+        const qs = new URLSearchParams({ op: 'trend', reset: '1', equity: String(cfg.equity || 0), profile: cfg.profile || 'C1' })
+        try {
+          const res = await fetch(`${API}?${qs.toString()}`, { cache: 'no-store' })
+          const j = await res.json()
+          if (!j.ok) { setResetMsg(`重置失败：${j.error || '未知错误'}`); return }
+          setResetMsg(`已重置到 ${j.startDate}，策略持仓已清空`)
+          refresh()
+        } catch (e) {
+          setResetMsg('重置失败：' + String(e.message || e))
+        }
       }
 
       // 品种目录只拉一次：用来支持"按名称找代码"（输中文也能搜到）
@@ -925,9 +960,19 @@ window.__ModuleLoader__.load({
       const rankOf = new Map(confirmed.map((c) => [c.code, c.rank]))
       const unconfirmed = state.unconfirmed || []
       const manualCodes = new Set(positions.map((p) => p.code))
+      const skippedKeys = new Set([...(state.skipped || []), ...skippedLocal])
+      const skipDay = state.confirmDay || state.date
+      const skippedToday = new Set(
+        [...skippedKeys]
+          .filter((k) => k.endsWith(`|${skipDay}`))
+          .map((k) => k.split('|')[0]),
+      )
       // 把「明日任务」和「收盘确认」合成一张可执行卡片：方向、手数、开仓、止损、止盈、风险
+      // stopped 只是「今日盘中已止损」的回报，不是明日动作，不能进任务卡
+      const stoppedCount = tasks.filter((t) => t.action === 'stopped').length
       // 已手动确认的品种不再重复显示开仓任务
       const actionRows = tasks
+        .filter((t) => !(skippedToday.has(t.code) && (t.action === 'open' || t.action === 'reverse')) && t.action !== 'stopped')
         .filter((t) => !(manualCodes.has(t.code) && (t.action === 'open' || t.action === 'reverse')))
         .map((t) => {
         const c = confirmed.find((x) => x.code === t.code && (x.channel || 'main') === (t.channel || 'main'))
@@ -939,8 +984,16 @@ window.__ModuleLoader__.load({
         return { ...t, c, entry, stop, risk, tp1, tp2, lots: Number.isFinite(c?.lots) ? c.lots : null, riskYuan: c?.riskYuan ?? null }
       })
       const dirText = (d) => (d > 0 ? '多' : '空')
+      const strategyName = (key) => {
+        const hit = (state.strategyCatalog || []).find((s) => s.key === key)
+        return hit?.label || key
+      }
+      const strategyText = (row) => {
+        const keys = Array.isArray(row?.strategies) && row.strategies.length ? row.strategies : [row?.strategy]
+        return Array.from(new Set(keys.filter(Boolean))).map(strategyName).join(' + ')
+      }
       const manualCandidates = confirmed
-        .filter((c) => c.accepted !== false && Number(c.lots) > 0 && !manualCodes.has(c.code))
+        .filter((c) => c.accepted !== false && Number(c.lots) > 0 && !manualCodes.has(c.code) && !skippedKeys.has(`${c.code}|${c.day || skipDay}`))
         .sort((a, b) => (Number(b.vr) || 0) - (Number(a.vr) || 0))
       const draftOf = (c) => manualDrafts[c.code] || {}
       const setDraft = (code, patch) => setManualDrafts((prev) => ({ ...prev, [code]: { ...(prev[code] || {}), ...patch } }))
@@ -969,6 +1022,25 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const skipManual = async (c) => {
+        const day = c.day || skipDay
+        const qs = new URLSearchParams({
+          op: 'trend', manual: 'skip', code: c.code, day: String(day || ''),
+        })
+        try {
+          const res = await fetch(`${API}?${qs.toString()}`, { cache: 'no-store' })
+          const j = await res.json()
+          if (!j.ok) { setManualMsg(`跳过失败：${j.error || '未知错误'}`); return }
+          const skippedKey = `${c.code}|${day}`
+          setSkippedLocal((prev) => (prev.includes(skippedKey) ? prev : [...prev, skippedKey]))
+          setManualMsg(`已选择不买入 ${c.name || c.code}（${day}），已从待确认列表移除`)
+          setManualDrafts((prev) => { const next = { ...prev }; delete next[c.code]; return next })
+          refresh()
+        } catch (e) {
+          setManualMsg('跳过失败：' + String(e.message || e))
+        }
+      }
+
       const closeManual = async (p) => {
         const raw = window.prompt(`平仓价（${p.name || p.code}，入场 ${p.entryPrice}）`, String(p.entryPrice))
         if (raw == null) return
@@ -992,11 +1064,14 @@ window.__ModuleLoader__.load({
       }
 
       // 顶部状态徽章：把原来一长串 "·" 拼接拆成独立可读的指标。
+      const activeProfile = (state.profiles || []).find((p) => p.key === (state.profile || cfg.profile))
+      const maxPositions = activeProfile?.maxPositions || 8
       const badges = [
         { label: '状态', value: stateText, warn: state.state === 'stale' || state.state === 'closed' },
         { label: '权益', value: cfg.equity ? `${(cfg.equity / 10000).toFixed(0)} 万` : '未设置', warn: !cfg.equity },
-        state.date ? { label: '数据日', value: state.date } : null,
-        { label: '持仓', value: `${positions.length}/8` },
+        state.date ? { label: '数据日', value: state.date, warn: state.dataStale } : null,
+        { label: '数据源', value: state.dataSource === 'main' ? '主连' : '加权', warn: state.dataStale },
+        { label: '持仓', value: `${positions.length}/${maxPositions}` },
         state.since ? { label: '监控起点', value: state.since } : null,
         state.historical ? { label: '历史未监控', value: state.historical, warn: true } : null,
         state.refreshFailures ? { label: '刷新失败', value: state.refreshFailures, warn: true } : null,
@@ -1133,6 +1208,9 @@ window.__ModuleLoader__.load({
                   h('p', { className: 'frr-note' }, state.confirmWindow
                     ? `执行：${state.confirmWindow}；低开超过参考价 0.5% 不追`
                     : '明日开盘执行；低开超过参考价 0.5% 不追'),
+                    stoppedCount
+                      ? h('p', { className: 'frr-note' }, `另有 ${stoppedCount} 条今日盘中已止损记录，已移出明日任务`)
+                      : null,
                   h(
                     'div',
                     { className: 'frr-actions' },
@@ -1154,6 +1232,7 @@ window.__ModuleLoader__.load({
                             ['风险', t.riskYuan ? `${Math.round(t.riskYuan).toLocaleString()} 元` : '—'],
                             ['量比', t.vr ? Number(t.vr).toFixed(2) : '—'],
                             ['板块', t.sector || '—'],
+                            ['策略', strategyText(t) || '—'],
                             ['依据', t.reason || ''],
                           ]
                           return h('div', { key: t.code + t.action + (t.dir || ''), className: 'frr-action' + (ok ? '' : ' frr-rejected') },
@@ -1184,7 +1263,7 @@ window.__ModuleLoader__.load({
                           return h('div', { key: c.code, className: 'frr-manual' },
                             h('div', { className: 'frr-action-head' },
                               h('span', { className: 'frr-item-name ' + dirCls(c.dir) }, `${c.name || c.code} ${dirText(c.dir)}`),
-                              h('span', { className: 'frr-tag' }, `#${c.rank || '—'} 待确认`),
+                              h('span', { className: 'frr-tag' }, `${strategyText(c)} · #${c.rank || '—'} 待确认`),
                             ),
                             h('div', { className: 'frr-manual-fields' },
                               h('label', null, '买入价',
@@ -1203,6 +1282,7 @@ window.__ModuleLoader__.load({
                               ),
                               h('span', { className: 'frr-hint' }, `止损 ${f(c.stop ?? c.estStop)}`),
                               h('button', { className: 'frr-primary', onClick: () => confirmManual(c) }, '确认买入'),
+                              h('button', { className: 'frr-skip', onClick: () => skipManual(c) }, '不买入'),
                             ),
                           )
                         })
@@ -1236,7 +1316,7 @@ window.__ModuleLoader__.load({
                               dir: c.dir,
                               rejected: !ok,
                               tag: h('span', { className: 'frr-tag' },
-                                `${c.rank ? '#' + c.rank + ' ' : ''}${ok ? '过约束' : (c.lots === 0 ? '0 手观察' : '不开仓')}`),
+                                `${strategyText(c)} · ${c.rank ? '#' + c.rank + ' ' : ''}${ok ? '过约束' : (c.lots === 0 ? '0 手观察' : '不开仓')}`),
                               meta: ok
                                 ? `参考开仓 ${f(c.entryRef ?? c.closeMain)} · 止损 ${f(c.stop ?? c.estStop)}` +
                                   (Number.isFinite(c.tp) ? ` · 2R ${f(c.tp)}` : '') +
@@ -1325,6 +1405,32 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'frr-hint' }, 'C1 默认；C2 仅作对比'),
                   ),
                 ),
+                h(
+                  'div',
+                    { className: 'frr-field' },
+                    h('span', { className: 'frr-field-label' }, '并行策略'),
+                    h(
+                      'div',
+                      { className: 'frr-field-ctrl' },
+                      (state.strategyCatalog && state.strategyCatalog.length
+                        ? state.strategyCatalog
+                        : [{ key: 'breakout', label: '通道突破' }, { key: 'rebound', label: '辅2 反弹' }]
+                      ).map((s) => {
+                        const keys = String(strategyDraft || '').split(',').filter(Boolean)
+                        return h('button', {
+                          key: s.key,
+                          className: 'frr-tab' + (keys.includes(s.key) ? ' is-on' : ''),
+                          onClick: () => {
+                            const next = new Set(keys)
+                            if (next.has(s.key)) next.delete(s.key)
+                            else next.add(s.key)
+                            if (next.size) setStrategyDraft(Array.from(next).join(','))
+                          },
+                        }, s.label)
+                      }),
+                      h('span', { className: 'frr-hint' }, '共享持仓/任务/确认；同品种反向视为冲突'),
+                    ),
+                ),
               ),
               h(
                 Section,
@@ -1376,8 +1482,10 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'frr-note' }, '输入中文名可搜索合约代码，点候选标签即可填入；留空表示使用默认品种池。'),
                 h('div', { className: 'frr-savebar' },
                   h('button', { className: 'frr-primary', disabled: !cfgDirty, onClick: saveCfg }, '保存配置'),
+                    h('button', { className: 'frr-skip', onClick: resetPositions }, '清空策略持仓'),
                   h('button', { disabled: !cfgDirty, onClick: resetCfgDrafts }, '放弃修改'),
                   h('span', { className: 'frr-hint' }, cfgDirty ? '有未保存修改' : '已保存'),
+                  resetMsg ? h('span', { className: 'frr-hint' }, resetMsg) : null,
                 ),
               ),
             ),
