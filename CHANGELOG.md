@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here.
 
+## 0.1.3 — 2026-11-25
+
+### Fixed
+
+- Trend API health no longer reads the removed strategy-replay positions field.
+- Manual real positions now get MA/TRIX/hold-expiry exit alerts after the close even when the quote
+  feed is frozen; exits use the confirmed strategy's exit configuration.
+- Exit alerts are persisted separately from the daily alert set so the 21:00 trading-day rollover
+  does not send the same exit twice.
+- Status reports stale data before the closed market, and `equity=0` is honored instead of keeping
+  the previous account value.
+
+### Changed
+
+- Removed strategy-replay positions and their task/portfolio paths; only manually confirmed real
+  positions can block entries or consume portfolio limits.
+- Manual position confirmation re-checks notional, margin, risk, concurrency and sector limits using
+  the entered price, stop and lots.
+
 ## 0.1.2 — 2026-11-23
 
 ### Added

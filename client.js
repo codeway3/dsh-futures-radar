@@ -13,7 +13,6 @@ window.__ModuleLoader__.load({
       strategies: 'breakout,rebound',
       watch: '',
       exclude: '',
-      pauseUntil: 0,
     }
 
     /* ───────────── 配置 ───────────── */
@@ -30,8 +29,6 @@ window.__ModuleLoader__.load({
       } catch (e) {
         /* 忽略 */
       }
-      // 老配置里 equity=0：按默认 100 万启动，避免所有信号都是 0 手
-      if (!Number(out.equity) || Number(out.equity) <= 0) out.equity = DEFAULT_CFG.equity
       cfgMemo = out
       return out
     }
@@ -60,6 +57,8 @@ window.__ModuleLoader__.load({
     /* @testable:toast-start */
     const TOAST_QUEUE_MAX = 8
     const TOAST_SEEN_MAX = 200
+    // 同一 tick 的 trigger/stop/confirm 可能共用 at；id 优先，兜底也要带 kind。
+    const alertKey = (a) => String(a?.id || [a?.kind || '', a?.code || '', a?.at || ''].join('|'))
 
     function toastReducer(state, action) {
       switch (action.type) {
@@ -68,7 +67,7 @@ window.__ModuleLoader__.load({
           const queue = state.queue.slice()
           let added = 0
           for (const a of action.items || []) {
-            const key = String(a.code) + '|' + String(a.at)
+            const key = alertKey(a)
             if (seen.has(key)) continue
             seen.add(key)
             queue.push(a)
@@ -248,9 +247,14 @@ window.__ModuleLoader__.load({
       since: null,
       strategies: ['breakout', 'rebound'],
       strategyCatalog: [],
-      historical: 0,
       confirmDay: null,
       confirmWindow: null,
+      confirmPending: false,
+      skipped: [],
+      open: false,
+      equity: 0,
+      refreshFailures: 0,
+      refreshPausedUntil: null,
       state: 'idle',
     }
 
@@ -277,7 +281,7 @@ window.__ModuleLoader__.load({
         'op=trend',
         cfg.watch ? 'codes=' + encodeURIComponent(cfg.watch) : '',
         cfg.exclude ? 'exclude=' + encodeURIComponent(cfg.exclude) : '',
-        cfg.equity ? 'equity=' + encodeURIComponent(cfg.equity) : '',
+        cfg.equity != null && Number.isFinite(Number(cfg.equity)) ? 'equity=' + encodeURIComponent(cfg.equity) : '',
         cfg.profile ? 'profile=' + encodeURIComponent(cfg.profile) : '',
         cfg.strategies ? 'strategies=' + encodeURIComponent(cfg.strategies) : '',
       ]
@@ -307,10 +311,13 @@ window.__ModuleLoader__.load({
           dataSource: json.dataSource || 'weighted',
           dataStale: !!json.dataStale,
           since: json.since || null,
-          historical: Number(json.historical) || 0,
           confirmDay: json.confirmDay || null,
           confirmWindow: json.confirmWindow || null,
           confirmPending: !!json.confirmPending,
+          skipped: Array.isArray(json.skipped) ? json.skipped : [],
+          open: !!json.open,
+          equity: Number(json.equity) || 0,
+          refreshPausedUntil: json.refreshPausedUntil || null,
           profiles: Array.isArray(json.profiles) ? json.profiles : [],
           strategies: Array.isArray(json.strategies) ? json.strategies : [],
           strategyCatalog: Array.isArray(json.strategyCatalog) ? json.strategyCatalog : [],
@@ -337,7 +344,7 @@ window.__ModuleLoader__.load({
 
     /** 记录"这条确实被弹出来了"，供历史面板区分已下发/已展示 */
     function markShown(alert) {
-      if (alert) radar.shown.add(String(alert.code) + '|' + String(alert.at))
+      if (alert) radar.shown.add(alertKey(alert))
     }
 
     function useRadarScan(cfg, active) {
@@ -470,7 +477,7 @@ window.__ModuleLoader__.load({
       @keyframes frr-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
       @media (prefers-reduced-motion: reduce){.frr-pill{animation:none}}
       /* ── 主页面：居中容器 + 卡片分区 ── */
-      .frr-page{box-sizing:border-box;width:min(100%,960px);max-width:960px;margin:0 auto;flex:0 1 auto;
+      .frr-page{box-sizing:border-box;width:min(100%,1080px);max-width:1080px;margin:0 auto;flex:0 1 auto;
         padding:14px 16px 28px;font-size:13px;line-height:1.6;
         height:100%;min-height:0;max-height:100%;overflow-y:auto;overflow-x:hidden;
         overscroll-behavior:contain;scrollbar-gutter:stable;
@@ -515,6 +522,34 @@ window.__ModuleLoader__.load({
         border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.09));
         border-radius:12px;padding:12px 14px;min-width:0}
       .frr-panel.wide{grid-column:1/-1}
+      /* 固定仪表盘：区域固定、行高固定，模块内部自己滚动，不再随内容多少跳位 */
+      .frr-dashboard{display:grid;
+        grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);
+        grid-template-areas:
+          "actions actions"
+          "manual confirm"
+          "positions zero"
+          "cap recent"
+          "closed closed";
+        grid-template-rows:300px 300px 220px 220px 220px;
+        gap:12px;align-items:stretch}
+      .frr-dashboard>.frr-panel{height:100%;min-height:0;overflow:hidden}
+      .frr-dashboard>.frr-panel.wide{grid-column:auto}
+      .frr-area-actions{grid-area:actions}
+      .frr-area-manual{grid-area:manual}
+      .frr-area-confirm{grid-area:confirm}
+      .frr-area-positions{grid-area:positions}
+      .frr-area-zero{grid-area:zero}
+      .frr-area-cap{grid-area:cap}
+      .frr-area-recent{grid-area:recent}
+      .frr-area-closed{grid-area:closed}
+      .frr-dashboard .frr-list,
+      .frr-dashboard .frr-manual-list{flex:1 1 auto;min-height:0;overflow:auto;padding-right:2px}
+      .frr-dashboard .frr-list.scroll{max-height:none}
+      .frr-dashboard .frr-actions{flex:1 1 auto;min-height:0;overflow:auto;align-content:start;padding-right:2px}
+      .frr-dashboard .frr-area-confirm>div{display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
+      .frr-dashboard .frr-area-confirm .frr-list{flex:1 1 auto;min-height:0;overflow:auto}
+      .frr-dashboard .frr-empty{min-height:0}
       .frr-panel-head{display:flex;align-items:center;gap:9px;margin-bottom:8px;
         padding-bottom:9px;border-bottom:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.06))}
       .frr-panel-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary,#e6e8eb);letter-spacing:.03em}
@@ -589,6 +624,8 @@ window.__ModuleLoader__.load({
         .frr-head{flex-direction:column;align-items:stretch}
         .frr-field-label{width:100%}
         .frr-grid,.frr-actions{grid-template-columns:1fr}
+        .frr-dashboard{grid-template-columns:1fr;grid-template-rows:none;grid-auto-rows:minmax(180px,auto);
+          grid-template-areas:"actions" "manual" "confirm" "positions" "zero" "cap" "recent" "closed"}
       }
       @media (min-width:721px) and (max-width:860px){
         .frr-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -725,14 +762,12 @@ window.__ModuleLoader__.load({
       const [ui, dispatchUi] = useReducer(detailReducer, DETAIL_INIT)
       const detail = ui.detail
       const paused = ui.paused
-      const pausedUntil = cfg.pauseUntil || 0
 
-      // 新事件入队（暂停期间只入历史，不打扰）
+      // 新事件入队
       useEffect(() => {
         if (!state.alerts || !state.alerts.length) return
-        if (pausedUntil > Date.now()) return
         dispatch({ type: 'push', items: state.alerts })
-      }, [state.at, pausedUntil])
+      }, [state.at])
 
       // 「已弹出」必须在它真正成为当前展示项时才登记。
       // 写在入队处会提前标脏：前一条还开着详情时，后一条会被误标成"已弹出"。
@@ -841,7 +876,6 @@ window.__ModuleLoader__.load({
       const [strategyDraft, setStrategyDraft] = useState(cfg.strategies || 'breakout,rebound')
       const [manualDrafts, setManualDrafts] = useState({})
       const [manualMsg, setManualMsg] = useState('')
-      const [resetMsg, setResetMsg] = useState('')
       const [skippedLocal, setSkippedLocal] = useState([])
       const [varieties, setVarieties] = useState([])
 
@@ -873,21 +907,6 @@ window.__ModuleLoader__.load({
         setStrategyDraft(cfg.strategies || 'breakout,rebound')
         setWatchDraft(cfg.watch || '')
         setExcludeDraft(cfg.exclude || '')
-      }
-      const resetPositions = async () => {
-        const ok = window.confirm('清空策略回放的自动持仓，并把监控起点重置为今天？\n\n手动确认的真实持仓不会受影响；已确认的历史记录也会保留。')
-        if (!ok) return
-        setResetMsg('正在重置…')
-        const qs = new URLSearchParams({ op: 'trend', reset: '1', equity: String(cfg.equity || 0), profile: cfg.profile || 'C1' })
-        try {
-          const res = await fetch(`${API}?${qs.toString()}`, { cache: 'no-store' })
-          const j = await res.json()
-          if (!j.ok) { setResetMsg(`重置失败：${j.error || '未知错误'}`); return }
-          setResetMsg(`已重置到 ${j.startDate}，策略持仓已清空`)
-          refresh()
-        } catch (e) {
-          setResetMsg('重置失败：' + String(e.message || e))
-        }
       }
 
       // 品种目录只拉一次：用来支持"按名称找代码"（输中文也能搜到）
@@ -948,8 +967,6 @@ window.__ModuleLoader__.load({
         setExcludeDraft(cfg.exclude || '')
       }, [cfg.watch, cfg.exclude])
 
-      const pauseUntil = cfg.pauseUntil || 0
-      const pausedLeft = pauseUntil > Date.now() ? Math.ceil((pauseUntil - Date.now()) / 60000) : 0
       const stateText = STATE_TEXT[state.state] || '未知'
       const positions = state.positions || []
       const zeroLots = state.zeroLots || []
@@ -967,6 +984,10 @@ window.__ModuleLoader__.load({
           .filter((k) => k.endsWith(`|${skipDay}`))
           .map((k) => k.split('|')[0]),
       )
+      // 组合层已经拒绝的开仓任务，不再放进“明日操作”；只在收盘确认里保留原因。
+      const rejectedOpenCodes = new Set(
+        confirmed.filter((c) => c.accepted === false).map((c) => c.code),
+      )
       // 把「明日任务」和「收盘确认」合成一张可执行卡片：方向、手数、开仓、止损、止盈、风险
       // stopped 只是「今日盘中已止损」的回报，不是明日动作，不能进任务卡
       const stoppedCount = tasks.filter((t) => t.action === 'stopped').length
@@ -974,6 +995,7 @@ window.__ModuleLoader__.load({
       const actionRows = tasks
         .filter((t) => !(skippedToday.has(t.code) && (t.action === 'open' || t.action === 'reverse')) && t.action !== 'stopped')
         .filter((t) => !(manualCodes.has(t.code) && (t.action === 'open' || t.action === 'reverse')))
+        .filter((t) => !((t.action === 'open' || t.action === 'reverse') && rejectedOpenCodes.has(t.code)))
         .map((t) => {
         const c = confirmed.find((x) => x.code === t.code && (x.channel || 'main') === (t.channel || 'main'))
         const entry = Number.isFinite(c?.entryRef) ? c.entryRef : (Number.isFinite(c?.closeMain) ? c.closeMain : t.close)
@@ -1007,6 +1029,7 @@ window.__ModuleLoader__.load({
           op: 'trend', manual: 'open', code: c.code, name: c.name || '',
           dir: String(c.dir), entryPrice: String(entry), stop: String(stop),
           lots: String(Math.floor(lots)), equity: String(cfg.equity || 0), profile: cfg.profile || 'C1',
+          strategy: c.strategy || 'breakout',
         })
         if (cfg.watch) qs.set('codes', cfg.watch)
         if (cfg.exclude) qs.set('exclude', cfg.exclude)
@@ -1073,10 +1096,8 @@ window.__ModuleLoader__.load({
         { label: '数据源', value: state.dataSource === 'main' ? '主连' : '加权', warn: state.dataStale },
         { label: '持仓', value: `${positions.length}/${maxPositions}` },
         state.since ? { label: '监控起点', value: state.since } : null,
-        state.historical ? { label: '历史未监控', value: state.historical, warn: true } : null,
         state.refreshFailures ? { label: '刷新失败', value: state.refreshFailures, warn: true } : null,
         tasks.length ? { label: '明日任务', value: tasks.length } : null,
-        pausedLeft ? { label: '已暂停', value: `${pausedLeft} 分钟`, warn: true } : null,
       ].filter(Boolean)
 
       return h(
@@ -1116,18 +1137,13 @@ window.__ModuleLoader__.load({
                   h('span', { key: i, className: 'frr-badge' + (b.warn ? ' warn' : '') },
                     h('span', null, b.label), h('b', null, String(b.value))),
                 ),
-                h(
-                  'button',
-                  { style: { marginLeft: 'auto' }, onClick: () => writeCfg({ pauseUntil: pausedLeft ? 0 : Date.now() + 30 * 60 * 1000 }) },
-                  pausedLeft ? '恢复提醒' : '暂停 30 分钟',
-                ),
               ),
               h(
                 'div',
-                { className: 'frr-grid' },
+                { className: 'frr-dashboard' },
                 h(
                   Section,
-                  { title: '当前持仓', count: positions.length },
+                  { title: '当前持仓', count: positions.length, className: 'frr-area-positions' },
                   h(
                     'div',
                     { className: 'frr-list' },
@@ -1150,46 +1166,48 @@ window.__ModuleLoader__.load({
                   ),
                 ),
 
-                closedManual.length
-                  ? h(
-                      Section,
-                      { title: '手动回顾', count: closedManual.length },
-                      h('div', { className: 'frr-list' },
-                        closedManual.slice().reverse().map((p) =>
+                h(
+                  Section,
+                  { title: '手动回顾', count: closedManual.length, className: 'frr-area-closed' },
+                  h('div', { className: 'frr-list' },
+                    closedManual.length
+                      ? closedManual.slice().reverse().map((p) =>
                           h(Item, {
                             key: p.id,
                             name: `${p.name || p.code} ${dirText(p.dir)}`,
                             dir: p.dir,
                             meta: `${p.entryDate} @${Number(p.entryPrice).toFixed(2)} → ${p.exitDate} @${Number(p.exitPrice).toFixed(2)} · ${p.pnlPct > 0 ? '+' : ''}${Number(p.pnlPct).toFixed(2)}%`,
                           }),
-                        ),
-                      ),
-                    )
-                  : null,
+                        )
+                      : h(Empty, null, '暂无已平仓记录'),
+                  ),
+                ),
 
-                zeroLots.length
-                  ? h(
-                      Section,
-                      { title: '0 手信号', count: zeroLots.length },
-                      h('div', { className: 'frr-list' },
-                        zeroLots.map((z) =>
-                          h(Item, {
+                h(
+                  Section,
+                  { title: '0 手信号', count: zeroLots.length, className: 'frr-area-zero' },
+                  h('div', { className: 'frr-list' },
+                    zeroLots.length
+                      ? zeroLots.map((z) => {
+                          const zEntry = Number(z.entryRef ?? z.entryPrice)
+                          const zStop = Number(z.stop ?? z.stopPrice)
+                          return h(Item, {
                             key: z.code + z.entryDate,
                             name: `${z.name || z.code} ${dirText(z.dir)}`,
                             dir: z.dir,
-                            meta: `${z.entryDate} @${Number(z.entryPrice).toFixed(2)} · ${z.reason || '0 手'} · 未开仓${z.backfilled ? '（补算）' : ''}`,
-                          }),
-                        ),
-                      ),
-                    )
-                  : null,
+                            meta: `${z.entryDate || '—'} · 参考 ${Number.isFinite(zEntry) ? zEntry.toFixed(2) : '—'} · 止损 ${Number.isFinite(zStop) ? zStop.toFixed(2) : '—'} · ${z.reason || '0 手'} · 未开仓${z.backfilled ? '（补算）' : ''}`,
+                          })
+                        })
+                      : h(Empty, null, '暂无 0 手信号'),
+                  ),
+                ),
 
-                (state.capRejected || []).length
-                  ? h(
-                      Section,
-                      { title: '组合剔除', count: state.capRejected.length },
-                      h('div', { className: 'frr-list' },
-                        state.capRejected.map((p) =>
+                h(
+                  Section,
+                  { title: '组合剔除', count: (state.capRejected || []).length, className: 'frr-area-cap' },
+                  h('div', { className: 'frr-list' },
+                    (state.capRejected || []).length
+                      ? state.capRejected.map((p) =>
                           h(Item, {
                             key: p.code + p.entryDate,
                             name: `${p.name || p.code} ${dirText(p.dir)}`,
@@ -1197,14 +1215,14 @@ window.__ModuleLoader__.load({
                             rejected: true,
                             meta: p.reason || '超出组合上限',
                           }),
-                        ),
-                      ),
-                    )
-                  : null,
+                        )
+                      : h(Empty, null, '暂无组合剔除'),
+                  ),
+                ),
 
                 h(
                   Section,
-                  { title: '明日操作', count: actionRows.length, wide: true, className: 'frr-priority-1' },
+                  { title: '明日操作', count: actionRows.length, className: 'frr-priority-1 frr-area-actions' },
                   h('p', { className: 'frr-note' }, state.confirmWindow
                     ? `执行：${state.confirmWindow}；低开超过参考价 0.5% 不追`
                     : '明日开盘执行；低开超过参考价 0.5% 不追'),
@@ -1251,7 +1269,7 @@ window.__ModuleLoader__.load({
 
                 h(
                   Section,
-                  { title: '手动确认（确认后才进持仓）', count: manualCandidates.length, wide: true, className: 'frr-priority-2' },
+                  { title: '手动确认（确认后才进持仓）', count: manualCandidates.length, className: 'frr-priority-2 frr-area-manual' },
                   manualMsg ? h('p', { className: 'frr-note' }, manualMsg) : null,
                   h(
                     'div',
@@ -1292,7 +1310,7 @@ window.__ModuleLoader__.load({
 
                 h(
                   Section,
-                  { title: `收盘确认${state.confirmDay ? ' · ' + state.confirmDay : ''}`, count: confirmed.length },
+                  { title: `收盘确认${state.confirmDay ? ' · ' + state.confirmDay : ''}`, count: confirmed.length, className: 'frr-area-confirm' },
                   h(
                     'div',
                     null,
@@ -1341,7 +1359,7 @@ window.__ModuleLoader__.load({
 
                 h(
                   Section,
-                  { title: '最近提醒', count: recent.length, wide: true },
+                  { title: '最近提醒', count: recent.length, className: 'frr-area-recent' },
                   h(
                     'div',
                     { className: 'frr-list scroll' },
@@ -1482,10 +1500,8 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'frr-note' }, '输入中文名可搜索合约代码，点候选标签即可填入；留空表示使用默认品种池。'),
                 h('div', { className: 'frr-savebar' },
                   h('button', { className: 'frr-primary', disabled: !cfgDirty, onClick: saveCfg }, '保存配置'),
-                    h('button', { className: 'frr-skip', onClick: resetPositions }, '清空策略持仓'),
                   h('button', { disabled: !cfgDirty, onClick: resetCfgDrafts }, '放弃修改'),
                   h('span', { className: 'frr-hint' }, cfgDirty ? '有未保存修改' : '已保存'),
-                  resetMsg ? h('span', { className: 'frr-hint' }, resetMsg) : null,
                 ),
               ),
             ),

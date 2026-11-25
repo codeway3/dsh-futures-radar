@@ -125,22 +125,25 @@ Two strategy sources are registered:
 
 Toggle them in **Config → Parallel strategies**. Phase 1 shares one account:
 
-- one shared set of positions, tasks, confirmations, manual positions and skips;
+- one shared set of **manually confirmed real positions**, tasks, confirmations and skips;
+- strategy-replay positions are no longer created or shown, and never affect portfolio,
+  holding checks or next-day tasks;
 - same code + same direction is merged into one task tagged `breakout + rebound`;
 - opposite directions are a strategy conflict: no automatic entry, only a rejection record;
-- a code already held is never opened again by another strategy;
-- disabling a strategy stops new entries but keeps its existing shared positions and their exits;
+- a code already held manually is never opened again;
 - every task/confirmation carries a `strategy` tag.
 
 Portfolio caps keep positions oldest-first and drop the **newest** position when notional, margin or
 risk would exceed the cap; rejected entries are returned as `capRejected`.
 
+Rejecting an open task removes it from the real-position and portfolio checks; the next rebuild is
+free to evaluate the remaining contracts.
+
 Contract multipliers live in `data/multipliers.json`; the `unverified` list (BZ/PL/AD) should be
 checked against exchange notices.
 
 When the computed lots are 0 the plugin raises a **0-lot signal** alert and does **not** enter a
-position. Positions reconstructed from daily bars while the plugin was offline are tagged
-**backfilled** (not live-confirmed).
+position.
 
 ## CLI
 
@@ -180,7 +183,6 @@ The left-sidebar **Trend Radar** icon opens the main page with two tabs:
 - **Config**: account equity, sizing profile (C1/C2/C3), parallel strategies, included/excluded varieties.
 
 There is no standalone settings page, enable switch or quiet hours any more; removing the plugin stops it.
-A 30-minute pause remains at the top of the Signals tab.
 
 ## Data and limitations
 

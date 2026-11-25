@@ -20,6 +20,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sectorOf } from '../sectors.js'
 import { defaultStartPath, defaultTrendCachePath } from '../trend-runtime.js'
+import { fetchEastmoneyKline } from '../eastmoney.js'
 import {
   TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES,
   computeSeries, planVariety, replaySeries, buildPlan, applyPortfolio, stopLevel, breakoutSignal, reboundSignal, liquidityOk, positionWeight, positionLots, admitExposure,
@@ -28,8 +29,6 @@ import {
 let CFG = { ...TREND_DEFAULTS, ...SIZING_PROFILES.C1 }
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
-const FIELDS = 'f51,f52,f53,f54,f55,f56' // date, open, close, high, low, volume
 const CONCURRENCY = 6
 const CFFEX = new Set(['IC', 'IF', 'IH', 'IM', 'T', 'TF', 'TL', 'TS'])
 
@@ -57,25 +56,7 @@ function ymd(date) {
 }
 
 async function fetchWeighted(varLower, { begin, end }) {
-  const secid = `159.${varLower}fi`
-  const url = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&klt=101&fqt=1`
-    + `&beg=${begin}&end=${end}&fields1=f1,f2,f3&fields2=${FIELDS}`
-  const res = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' },
-    signal: AbortSignal.timeout?.(15000),
-  })
-  if (!res.ok) throw new Error(`上游 ${res.status}`)
-  const json = await res.json()
-  const data = json?.data
-  if (!data?.klines?.length) return null
-  const bars = []
-  for (const line of data.klines) {
-    const [date, o, c, h, l, v] = line.split(',')
-    const bar = { date, o: Number(o), c: Number(c), h: Number(h), l: Number(l), v: Number(v) }
-    if (![bar.o, bar.c, bar.h, bar.l].every(Number.isFinite)) continue
-    bars.push(bar)
-  }
-  return { name: data.name, bars }
+  return fetchEastmoneyKline(varLower, { begin, end, timeoutMs: 15000 })
 }
 
 async function mapLimit(items, limit, fn) {

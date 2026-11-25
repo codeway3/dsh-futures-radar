@@ -104,7 +104,7 @@ export function apply(ctx) {
           journal: journal.file,
           trend: trendRuntime ? {
             date: trendRuntime.state.lastDate,
-            positions: trendRuntime.state.positions.length,
+            positions: (trendRuntime.state.manual || []).length,
             tasks: (trendRuntime.state.tasks || []).length,
             strategies: trendRuntime.state.strategies,
             error: trendRuntime.state.lastError,
@@ -155,7 +155,8 @@ export function apply(ctx) {
           })
           trendRuntimeKey = key
         }
-        const equity = Number(url.searchParams.get('equity') || 0) || 0
+        const equityRaw = url.searchParams.get('equity')
+        const equity = equityRaw == null ? undefined : (Number(equityRaw) || 0)
         const riskPct = Number(url.searchParams.get('risk') || 0) || undefined
         const profile = url.searchParams.get('profile') || undefined
         const strategies = url.searchParams.get('strategies') || undefined
@@ -181,6 +182,9 @@ export function apply(ctx) {
             entryPrice: Number(url.searchParams.get('entryPrice')),
             stop: Number(url.searchParams.get('stop')),
             lots: Number(url.searchParams.get('lots')),
+            equity,
+            profile,
+            strategy: url.searchParams.get('strategy') || 'breakout',
           })
           respond(res, result.ok ? 200 : 400, result)
           return
