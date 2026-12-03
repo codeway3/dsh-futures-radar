@@ -110,6 +110,7 @@ export function apply(ctx) {
             error: trendRuntime.state.lastError,
             barSources: trendRuntime.barSourceSummary(5),
             replacedBars: (trendRuntime.state.replacedBars || []).slice(-20),
+            calendar: trendRuntime.calendarStatus(),
           } : null,
         })
         return
@@ -204,10 +205,10 @@ export function apply(ctx) {
         return
       }
 
-      respond(res, 200, { ok: false, op, error: `未知 op: ${op}` })
+      respond(res, 404, { ok: false, op, error: `未知 op: ${op}` })
     } catch (err) {
       ctx.logger?.warn?.(`futures-radar: ${op} 失败 ${String(err)}`)
-      respond(res, 200, { ok: false, op, error: String(err?.message || err) })
+      respond(res, 500, { ok: false, op, error: String(err?.message || err) })
     }
   }
 

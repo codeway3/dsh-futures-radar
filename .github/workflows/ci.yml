@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 安装渲染冒烟依赖
+        run: npm install --no-package-lock --no-save react@18.3.1 react-dom@18.3.1
+
+      - name: 语法与契约检查
+        run: npm run check
+
+      - name: 自测
+        run: npm run selftest
+
+      - name: 渲染冒烟
+        run: npm run smoke

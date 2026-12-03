@@ -56,8 +56,8 @@
     "docs/pairs.md"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check eastmoney.js && node --check scripts/trend-scan.mjs && node --check scripts/backtest-profiles.mjs && node --check scripts/backtest-pa.mjs && node --check scripts/backtest-xs-momentum.mjs && node --check scripts/backtest-atr-reversion.mjs && node --check scripts/backtest-pairs.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs",
-    "selftest": "node scripts/selftest-trend.mjs && node scripts/selftest-trend-monitor.mjs",
+    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check eastmoney.js && node --check scripts/trend-scan.mjs && node --check scripts/backtest-profiles.mjs && node --check scripts/backtest-pa.mjs && node --check scripts/backtest-xs-momentum.mjs && node --check scripts/backtest-atr-reversion.mjs && node --check scripts/backtest-pairs.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs && node --check scripts/selftest-p1-refresh.mjs && node --check scripts/selftest-calendar.mjs",
+    "selftest": "node scripts/selftest-trend.mjs && node scripts/selftest-trend-monitor.mjs && node scripts/selftest-p1-refresh.mjs && node scripts/selftest-calendar.mjs",
     "trend": "node scripts/trend-scan.mjs",
     "backtest": "node scripts/backtest-profiles.mjs",
     "backtest:c3": "node scripts/backtest-profiles.mjs --profile=C3",
@@ -74,7 +74,8 @@
     "react-dom": "^18.3.1"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "0.2.2-rc.5"
   },
   "repository": {
     "type": "git",
@@ -97,9 +98,20 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.2.1-rc.3": "compatible",
-        "0.2.1-rc.5": "compatible"
+        "0.2.2-rc.5": "compatible"
       }
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.2-rc.5",
+    "react": "^18.3.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-client-ui-conversation": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
     }
   }
 }

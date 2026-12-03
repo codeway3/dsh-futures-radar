@@ -209,7 +209,8 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
   Historical positions use the current ratio (entry-day ratios are not stored).
 - Trading-day attribution: the night session starting at 21:00 belongs to the **next** trading day
   (Friday night → next Monday); 00:00–02:30 still belongs to that day. Dedupe, confirmation and
-  journal dates follow this rule. Exchange holidays are not modelled — check them manually.
+  journal dates follow this rule. Exchange holidays are modelled for 2026–2027; outside that range
+  the calendar falls back to weekends only and `op=health` reports `calendar.covered=false`.
 - Monitoring scope: `~/.dsh/futures-radar/monitor-start.json`. Only entries after that date are
   monitored; historical positions do not raise stop/take-profit alerts (`--all` shows them).
 - Deployment assumption: all time checks (15:10 / 15:15 / 21:00, trading-day attribution) assume the
@@ -217,7 +218,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 22+ and a DSH build that provides the `webServer` service.
+Requires Node.js 22+ and **DSH 0.2.2-rc.5** (a build that provides the `webServer` service).
 
 1. Link or copy this package into the profile's `node_modules`:
 

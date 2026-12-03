@@ -74,11 +74,38 @@ export function mergeBars(prev, next) {
   for (const b of next || []) if (b && b.date) map.set(b.date, b)
   return Array.from(map.values()).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
 }
+/** 法定节假日（2026–2027；周末由 isTradingDay 另行排除）。 */
+const CN_HOLIDAYS = new Set([
+  '2026-01-01', '2026-01-02', '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-23',
+  '2026-04-06', '2026-05-01', '2026-05-04', '2026-05-05', '2026-06-19', '2026-09-25',
+  '2026-10-01', '2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07',
+  '2027-01-01', '2027-02-05', '2027-02-08', '2027-02-09', '2027-02-10', '2027-02-11', '2027-02-12',
+  '2027-04-05', '2027-05-03', '2027-05-04', '2027-05-05', '2027-06-09', '2027-09-15',
+  '2027-10-01', '2027-10-04', '2027-10-05', '2027-10-06', '2027-10-07',
+])
+const isTradingDay = (d) => d.getDay() !== 0 && d.getDay() !== 6 && !CN_HOLIDAYS.has(ymdOf(d))
+
+/** 节假日表覆盖范围；超出后只按周末降级，并由 calendarStatus 明确告警。 */
+export const CALENDAR_COVERAGE = Object.freeze({ from: '2026-01-01', to: '2027-12-31' })
+
+export function calendarStatus(d = new Date()) {
+  const date = ymdOf(d)
+  const covered = date >= CALENDAR_COVERAGE.from && date <= CALENDAR_COVERAGE.to
+  return {
+    date,
+    covered,
+    trading: isTradingDay(d),
+    holiday: CN_HOLIDAYS.has(date) ? '法定节假日' : null,
+    from: CALENDAR_COVERAGE.from,
+    to: CALENDAR_COVERAGE.to,
+  }
+}
+
 const nextWeekday = (d) => {
   const x = new Date(d.getFullYear(), d.getMonth(), d.getDate())
   do {
     x.setDate(x.getDate() + 1)
-  } while (x.getDay() === 0 || x.getDay() === 6)
+  } while (!isTradingDay(x))
   return x
 }
 
@@ -92,7 +119,7 @@ const prevWeekday = (d) => {
   const x = new Date(d.getFullYear(), d.getMonth(), d.getDate())
   do {
     x.setDate(x.getDate() - 1)
-  } while (x.getDay() === 0 || x.getDay() === 6)
+  } while (!isTradingDay(x))
   return x
 }
 
@@ -106,7 +133,7 @@ export function closedTradingDay(d = new Date()) {
   const m = d.getHours() * 60 + d.getMinutes()
   let base = new Date(d.getFullYear(), d.getMonth(), d.getDate())
   if (m < 15 * 60 + 15) base = prevWeekday(base)
-  while (base.getDay() === 0 || base.getDay() === 6) base = prevWeekday(base)
+  while (!isTradingDay(base)) base = prevWeekday(base)
   return ymdOf(base)
 }
 
@@ -205,7 +232,7 @@ async function fetchWeighted(varLower, { begin, end } = {}) {
   throw new Error(`东财日线获取失败${detail}，保持缓存`)
 }
 
-export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
+export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, fetchQuoteBar: fetchQuoteBarOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
   const file = cacheFile || defaultTrendCachePath()
   const suppressPath = suppressFile || defaultSuppressPath()
   const startPath = startFile || defaultStartPath()
@@ -214,8 +241,10 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
   const stateFile = path.join(path.dirname(file), 'runtime-state.json')
   let bootAt = 0
   const fetchBars = fetchBarsOpt || fetchWeighted
+  const fetchQuoteBar = fetchQuoteBarOpt || fetchEastmoneyQuoteBar
   // 自测/回放会注入 fetchBars 来模拟失败，此时不要走真实网络的报价兜底，否则会掩盖测试注入的错误。
-  const allowQuoteFallback = !fetchBarsOpt
+  // 若测试显式注入 fetchQuoteBar，则允许走报价兜底，专门覆盖 reject 分支。
+  const allowQuoteFallback = !fetchBarsOpt || !!fetchQuoteBarOpt
   // 可注入时钟：自测固定到 15:20，避免依赖真实时段
   const now = typeof nowOpt === 'function' ? nowOpt : () => new Date()
   const today = () => tradingDayOf(now())
@@ -355,6 +384,13 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     try {
       const rt = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
       state.lastTickAt = Number(rt?.lastTickAt) || 0
+      state.refreshTriedAt = Number(rt?.refreshTriedAt) || 0
+      state.lastRefreshAttemptAt = Number(rt?.lastRefreshAttemptAt) || 0
+      state.lastRefreshSuccessAt = Number(rt?.lastRefreshSuccessAt) || 0
+      state.closeRefreshAt = Number(rt?.closeRefreshAt) || 0
+      state.refreshFailures = Number(rt?.refreshFailures) || 0
+      state.pausedUntil = Number(rt?.pausedUntil) || 0
+      if (rt?.lastRefreshOk === true || rt?.lastRefreshOk === false) state.lastRefreshOk = rt.lastRefreshOk
       if (Array.isArray(rt?.backfilledKeys)) state.backfilledKeys = new Set(rt.backfilledKeys.slice(-100))
       if (Array.isArray(rt?.confirmSent)) state.confirmSent = new Set(rt.confirmSent.slice(-500))
       if (Array.isArray(rt?.exitSent)) state.exitSent = new Set(rt.exitSent.slice(-500))
@@ -400,7 +436,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
   function save() {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true })
-      const tmp = `${file}.tmp`
+      const tmp = `${file}.tmp-${process.pid}`
       fs.writeFileSync(tmp, JSON.stringify({
         updatedAt: state.updatedAt,
         bars: state.bars,
@@ -416,6 +452,13 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     try {
       fs.writeFileSync(stateFile, JSON.stringify({
         lastTickAt: state.lastTickAt,
+        refreshTriedAt: state.refreshTriedAt || 0,
+        lastRefreshOk: state.lastRefreshOk,
+        lastRefreshAttemptAt: state.lastRefreshAttemptAt || 0,
+        lastRefreshSuccessAt: state.lastRefreshSuccessAt || 0,
+        closeRefreshAt: state.closeRefreshAt || 0,
+        refreshFailures: state.refreshFailures || 0,
+        pausedUntil: state.pausedUntil || 0,
         backfilledKeys: Array.from(state.backfilledKeys || []).slice(-100),
         confirmSent: Array.from(state.confirmSent || []).slice(-500),
         exitSent: Array.from(state.exitSent || []).slice(-500),
@@ -595,7 +638,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             // K 线接口被限流时，报价接口通常还能拿到当天这一根；已有历史时用它补今天，
             // 避免整个品种因为没有历史增量而卡在昨天。
             const lastBar = prev?.[prev.length - 1]
-            const fallback = allowQuoteFallback && lastBar ? await fetchEastmoneyQuoteBar(v.toLowerCase()) : null
+            const fallback = allowQuoteFallback && lastBar ? await fetchQuoteBar(v.toLowerCase()) : null
             // 关键：收盘后缓存里可能已经有一根「当天盘中」的旧日线（例如 11:20 的快照）。
             // 如果只接受 date 更新的 bar，这根 11:20 的旧值会一直挡住当天收盘数据，收盘确认永远 pending。
             // 同一天时用报价接口的结果覆盖最后一根；跨天时正常追加。
@@ -1008,7 +1051,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
               multiplier: mult, entryRef: entryMain, stop: estStop, tp, risk,
               riskYuan,
               riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
-              estStop, ratio: r, lots: size?.lots ?? null, accepted: !!rbTask, reject: rbRejected?.reject ?? null,
+              estStop, ratio: r, lots: size?.lots ?? 0, accepted: !!rbTask, reject: rbRejected?.reject ?? null,
             })
           }
         }
@@ -1020,6 +1063,22 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     state.confirmed = confirmed
     state.unconfirmed = unconfirmed
     state.confirmDay = day
+    persistRuntime()
+  }
+
+  /** 刷新完成后统一结算失败/熔断，并让下一次 tick 重建。 */
+  function finishRefresh() {
+    if (state.lastRefreshOk === true) {
+      state.refreshFailures = 0
+      state.pausedUntil = 0
+    } else {
+      state.refreshFailures = (state.refreshFailures || 0) + 1
+      if (state.refreshFailures >= BREAKER_AFTER) {
+        state.pausedUntil = now().getTime() + breakerMs(state.refreshFailures)
+      }
+    }
+    state.dirty = true
+    state.refreshing = null
     persistRuntime()
   }
 
@@ -1088,18 +1147,33 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     // 失败后退避：连续失败 1/2/3/4+ 次分别等 30m/1h/2h/4h（上限 6h）
     const waitMs = interval === Infinity ? Infinity : state.refreshFailures ? backoffMs(state.refreshFailures) : interval
     const due = Number.isFinite(waitMs) && now().getTime() - (state.refreshTriedAt || 0) >= waitMs
-    if (!paused && needsDaily && (due || forceCloseRefresh)) {
+    if (!paused && needsDaily && (due || forceCloseRefresh) && !state.refreshing) {
       if (forceCloseRefresh) state.closeRefreshAt = now().getTime()
       state.refreshTriedAt = now().getTime()
-      await refreshDaily()
-      if (state.lastRefreshOk === true) {
-        state.refreshFailures = 0
-        state.pausedUntil = 0
-      } else {
-        state.refreshFailures = (state.refreshFailures || 0) + 1
-        if (state.refreshFailures >= BREAKER_AFTER) {
-          state.pausedUntil = now().getTime() + breakerMs(state.refreshFailures)
+      if (forceCloseRefresh || !state.levels.size || bootstrapNeeded) {
+        // 收盘确认、首次预热、待历史补数据必须同步，确保本次 tick 拿到结果。
+        try {
+          await refreshDaily()
+        } catch (err) {
+          logger?.warn?.(`futures-radar: 同步刷新异常 ${String(err)}`)
+          state.lastRefreshOk = false
+          state.lastError = String(err?.message || err)
+          state.lastErrorSource = 'refresh'
+        } finally {
+          finishRefresh()
         }
+      } else {
+        // 盘中后台刷新：不让一次上游抓取堵住当前的行情/提醒请求；
+        // 完成后置 dirty，下一次 tick 再重建。
+        state.refreshing = refreshDaily()
+          .then(finishRefresh)
+          .catch((err) => {
+            logger?.warn?.(`futures-radar: 后台刷新异常 ${String(err)}`)
+            state.lastRefreshOk = false
+            state.lastError = String(err?.message || err)
+            state.lastErrorSource = 'refresh'
+            finishRefresh()
+          })
       }
     }
     if (state.dirty || !state.levels.size) rebuild()
@@ -1354,6 +1428,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       date: state.lastDate,
       dataSource: state.dataSource,
       dataStale,
+      calendar: calendarStatus(now()),
       settlement,
       nextRefreshAt: settlement.nextRefreshAt,
       since: state.startDate,
@@ -1544,5 +1619,5 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     return out
   }
 
-  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose, manualSkip, resetStart, barSourceSummary }
+  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose, manualSkip, resetStart, barSourceSummary, calendarStatus }
 }

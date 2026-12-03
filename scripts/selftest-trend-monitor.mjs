@@ -24,6 +24,9 @@ function test(name, fn) {
 async function testAsync(name, fn) {
   try { await fn(); pass++; console.log(`  ✓ ${name}`) } catch (err) { fail++; console.log(`  ✗ ${name}\n      ${err?.message || err}`) }
 }
+async function settleRefresh(rt) {
+  if (rt?.state?.refreshing) await rt.state.refreshing
+}
 
 function day(i) {
   const d = new Date(Date.UTC(2020, 0, 1))
@@ -915,18 +918,23 @@ await testAsync('runtime：连续失败 3 次后熔断 6 小时', async () => {
     startFile: path.join(tmp, 'start.json'),
   })
   await rt.tick() // 第 1 次失败
+  await settleRefresh(rt)
   clock = new Date('2026-11-13T15:51:00+08:00')
   await rt.tick() // 第 2 次失败
+  await settleRefresh(rt)
   clock = new Date('2026-11-13T16:52:00+08:00')
   const b3 = await rt.tick() // 第 3 次失败 → 熔断 6h
+  await settleRefresh(rt)
   assert.equal(calls, 3)
-  assert.equal(b3.refreshFailures, 3)
-  assert.ok(b3.refreshPausedUntil > clock.getTime(), '应进入 6 小时熔断')
+  assert.equal(rt.state.refreshFailures, 3)
+  assert.ok(rt.state.pausedUntil > clock.getTime(), '应进入 6 小时熔断')
   clock = new Date('2026-11-13T17:00:00+08:00')
   await rt.tick()
+  await settleRefresh(rt)
   assert.equal(calls, 3, '熔断期内不应再请求')
   clock = new Date('2026-11-13T22:53:00+08:00') // 6 小时后
   await rt.tick()
+  await settleRefresh(rt)
   assert.equal(calls, 4, '熔断结束后应再试一次')
 })
 
