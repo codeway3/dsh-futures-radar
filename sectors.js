@@ -18,7 +18,7 @@ export const SECTOR_MAP = {
     'M', 'Y', 'A', 'B', 'P', 'C', 'CS', 'JD', 'LH', 'RR', 'OI', 'RM', 'CF', 'CY', 'SR',
     'AP', 'CJ', 'PK', 'RS', 'WH', 'PM', 'RI', 'LR', 'JR', 'FB',
   ],
-  新兴: ['LC', 'SI', 'PS', 'SH', 'EC', 'LG', 'OP', 'PD', 'PF'],
+  新兴: ['LC', 'LI', 'SI', 'PS', 'SH', 'EC', 'LG', 'OP', 'PD', 'PF'],
 }
 
 const VARIETY_SECTOR = (() => {

@@ -12,15 +12,18 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, STRATEGIES, DEFAULT_STRATEGY_KEYS, computeSeries, buildPlan,
+  TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, RUNTIME_PROFILE_KEYS, STRATEGIES, DEFAULT_STRATEGY_KEYS, computeSeries, buildPlan,
   breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionLots, admitExposure, closeExit,
 } from './trend.js'
 import { buildMonitorLevels, evaluateOne, MONITOR_DEFAULTS } from './trend-monitor.js'
-import { fetchEastmoneyKline, fetchEastmoneyQuoteBar } from './eastmoney.js'
+import { fetchEastmoneyKline, fetchEastmoneyQuoteBar, fetchEastmoneyMarketDaily } from './eastmoney.js'
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
 // 已核对的最小变动价位；未收录品种先按 0.01 兜底，避免输出 12 位小数
-const PRICE_TICKS = { AG: 1, AU: 0.02, CU: 5, AL: 5, ZN: 5, SN: 10 }
+const PRICE_TICKS = { AG: 1, AU: 0.02, CU: 5, AL: 5, ZN: 5, SN: 10, LI: 20 }
+// 东财加权日线个别新品的价格单位不同：LI 返回 68.44，实际为 68,440 元/吨。
+// 只对已核对过的品种做定点缩放，避免误伤其他品种。
+const BAR_SCALE = { LI: 1000 }
 // 锚点结构变更时递增；旧版本的 ratioAnchor 不再直接信任，由日志重建
 const RATIO_ANCHOR_VERSION = 2
 const REFRESH_MS = 30 * 60 * 1000 // 收盘定稿/确认挂起时的刷新间隔
@@ -185,6 +188,7 @@ async function fetchSinaDaily(varUpper, { begin, end, since } = {}) {
 async function fetchWeighted(varLower, { begin, end } = {}) {
   // 单源模式：东财加权失败时只保留缓存，不再把新浪主连追加到加权历史。
   if (Date.now() < eastmoneyCooldownUntil) throw new Error('东财日线冷却中，保持缓存')
+  let upstreamError = null
   try {
     const data = await fetchEastmoneyKline(varLower, { begin, end })
     if (data?.bars?.length) {
@@ -192,12 +196,13 @@ async function fetchWeighted(varLower, { begin, end } = {}) {
       eastmoneyCooldownUntil = 0
       return data.bars
     }
-  } catch {
-    /* 计入失败次数，下面统一熔断 */
+  } catch (err) {
+    upstreamError = err
   }
   eastmoneyFailures += 1
   if (eastmoneyFailures >= 3) eastmoneyCooldownUntil = Date.now() + EASTMONEY_COOLDOWN_MS
-  throw new Error('东财日线获取失败，保持缓存')
+  const detail = upstreamError ? `：${String(upstreamError?.message || upstreamError)}` : ''
+  throw new Error(`东财日线获取失败${detail}，保持缓存`)
 }
 
 export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
@@ -236,6 +241,10 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     prevClose: new Map(), // code → 加权前收盘（主连/加权比价锚点）
     refreshTriedAt: 0,    // 上次尝试刷新日线的时间（避免每 tick 全量重拉）
     refreshFailures: 0,   // 连续刷新失败次数（指数退避用）
+    refreshErrors: [],    // 最近一轮逐品种刷新硬失败：[{code, at, reason}]
+    pendingHistory: [],   // 无历史且日线源不可用的品种（等待历史，不计失败）
+    lastRefreshAttemptAt: 0,
+    lastRefreshSuccessAt: 0,
     pausedUntil: 0,       // 熔断截止时间（连续失败后暂停刷新）
     confirmPending: false, // 已收盘但日线未更新，确认扫描挂起
     confirmPendingDay: null, // 待定所属交易日
@@ -251,6 +260,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     gapLogged: new Set(), // code|entryDate|exitDate，跳空穿越止损日志去重
     startDate: null,   // 监控起点（早于此日入场的历史仓位不展示）
     confirmDay: null,  // 已完成收盘确认扫描的日期
+    confirmedAt: 0,    // 最近一次收盘确认完成时间
     confirmed: [],     // 今日收盘确认（明日开盘入场）
     unconfirmed: [],   // 今日提醒过、但收盘未确认的品种及原因
     lastAlerts: [],
@@ -260,7 +270,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     zeroAlerted: new Set(),
     backfilledKeys: new Set(), // 已确认是「补算」的仓位（跨重启保留标记）
     lastTickAt: 0,       // 上次运行 tick 的时间（判断重启后的补算仓位）
-    profile: 'C1',       // 定仓方案：C1 默认，C2 观察
+    profile: 'C1',       // 运行时定仓方案：C1 保守 / C3 小账户
     capRejected: [],     // 因组合上限被剔除的仓位
     manual: [],          // 用户手动确认的真实持仓（带买入价）
     manualClosed: [],    // 已平仓的手动持仓，供回顾验证
@@ -276,6 +286,21 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
    * 旧缓存里可能已经写入过这种被放大 10/100 倍的最后一根日线，先按与前收的异常倍数修回来，
    * 并把 updatedAt 清零，强制本轮重新拉一次正常精度的数据。
    */
+  function normalizeBarScale(v, bars) {
+    const factor = BAR_SCALE[v]
+    if (!factor || !Array.isArray(bars) || !bars.length) return bars
+    const last = bars[bars.length - 1]
+    // 已归一化过就不要再乘；LI 当前原始值在 68 附近。
+    if (!(last?.c > 0) || last.c >= 1000) return bars
+    return bars.map((bar) => ({
+      ...bar,
+      o: Number.isFinite(bar.o) ? bar.o * factor : bar.o,
+      h: Number.isFinite(bar.h) ? bar.h * factor : bar.h,
+      l: Number.isFinite(bar.l) ? bar.l * factor : bar.l,
+      c: Number.isFinite(bar.c) ? bar.c * factor : bar.c,
+    }))
+  }
+
   function sanitizeBarScales(bars) {
     const fixed = []
     for (const [v, list] of Object.entries(bars || {})) {
@@ -300,8 +325,17 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
       if (raw && raw.bars && typeof raw.bars === 'object') {
         state.bars = raw.bars
+        let scaled = false
+        for (const v of Object.keys(state.bars)) {
+          const normalized = normalizeBarScale(v, state.bars[v])
+          if (normalized !== state.bars[v]) {
+            state.bars[v] = normalized
+            scaled = true
+          }
+        }
         state.updatedAt = Number(raw.updatedAt) || 0
         if (sanitizeBarScales(state.bars).length) state.updatedAt = 0
+        if (scaled) save()
       }
     } catch { /* 首次运行没有缓存 */ }
     // 监控起点：早于该日期入场的仓位视为历史，不计入持仓/不参与止损止盈提醒
@@ -464,11 +498,24 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       })
       let changed = 0
       let failed = 0
+      let errors = []
+      const pending = []
       const todayKey = ymd(end)
       // 只有「今天已经完整刷新过且收盘数据已定稿」才跳过；盘中 11:20 的当天快照不能算新鲜，
       // 否则 15:15 收盘确认会永远拿不到收盘那根日线。
       const todaySettledAt = Date.parse(`${todayKey}T15:10:00+08:00`)
       const todaySettled = Number(state.updatedAt || 0) >= todaySettledAt && state.lastRefreshOk === true
+      // 收盘后优先用 futsseapi 的全市场快照补「当天这一根」：
+      // 一次 5 个交易所请求，替代 70 个品种逐条打 push2his，压低反爬风险。
+      let snapshot = null
+      const targetDay = closedTradingDay(end)
+      const endMinutes = end.getHours() * 60 + end.getMinutes()
+      if (allowQuoteFallback && endMinutes >= 15 * 60 + 15) {
+        try {
+          const snap = await fetchEastmoneyMarketDaily()
+          if (snap?.bars?.size && snap.date === targetDay) snapshot = snap
+        } catch { /* 快照失败时退回 push2his 逐品种 */ }
+      }
       const queue = targets.slice()
       const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
       const worker = async () => {
@@ -477,6 +524,17 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           const v = varietyOf(code)
           // 增量：已有完整历史时只拉最近 30 天再合并；没有缓存才拉 900 天
           const prev = state.bars[v]
+          const snapBar = snapshot?.bars?.get(v)
+          if (snapBar && prev && prev.length >= TREND_DEFAULTS.warmup && snapBar.date === targetDay) {
+            const last = prev[prev.length - 1]
+            if (!last || snapBar.date >= last.date) {
+              state.bars[v] = snapBar.date === last.date
+                ? [...prev.slice(0, -1), snapBar]
+                : mergeBars(prev, [snapBar])
+              changed += 1
+              continue
+            }
+          }
           // 已拿到今天的品种不再重复请求：东财对批量抓取敏感，
           // 全量重拉会把配额浪费在已更新的品种上，并把真正缺数据的挤到后面。
           if (todaySettled && prev?.length && prev[prev.length - 1].date >= todayKey) continue
@@ -493,7 +551,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           await sleep(1500 + Math.random() * 1500)
           const since = prev?.[prev.length - 1]?.date
           try {
-            const bars = await fetchBars(v.toLowerCase(), { begin: ymd(begin), end: ymd(end), since })
+            const bars = normalizeBarScale(v, await fetchBars(v.toLowerCase(), { begin: ymd(begin), end: ymd(end), since }))
             if (bars && bars.length) {
               if (prev) {
                 state.bars[v] = mergeBars(prev, bars)
@@ -532,15 +590,57 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
                 : mergeBars(prev, [fallback])
               changed++
             } else {
-              state.lastError = String(err?.message || err)
-              state.lastErrorSource = 'refresh'
-              failed += 1
+              const reason = String(err?.message || err)
+              if (!lastBar) {
+                // 新上市品种还没有任何历史（如 LI0）。东财日线被反爬/冷却时，
+                // 报价接口也无法补出可回放的连续序列；这属于「等待历史」，
+                // 不能算全局刷新失败，否则一个新品会把整轮刷新和熔断拖死。
+                pending.push({ code, at: now().getTime(), reason })
+              } else {
+                state.lastError = reason
+                state.lastErrorSource = 'refresh'
+                errors.push({ code, at: now().getTime(), reason })
+                failed += 1
+              }
             }
           }
         }
       }
       await Promise.all(Array.from({ length: 2 }, worker))
+      // push2his K 线被反爬时，不再逐个品种用报价接口硬顶；
+      // 先用 futsseapi 的全市场快照合成「当天这一根」，一次请求补齐所有已有历史品种。
+      // 这只补当日，不伪造历史；没有历史的品种仍然进入待历史。
+      if (failed > 0 && allowQuoteFallback) {
+        try {
+          const snap = await fetchEastmoneyMarketDaily()
+          const filled = new Set()
+          for (const code of targets) {
+            const v = varietyOf(code)
+            const prev = state.bars[v]
+            const bar = snap?.bars?.get(v)
+            if (!prev || prev.length < TREND_DEFAULTS.warmup || !bar) continue
+            const last = prev[prev.length - 1]
+            if (!last || bar.date < last.date) continue
+            state.bars[v] = bar.date === last.date
+              ? [...prev.slice(0, -1), bar]
+              : mergeBars(prev, [bar])
+            changed += 1
+            filled.add(code)
+          }
+          if (filled.size) {
+            errors = errors.filter((e) => !filled.has(e.code))
+            failed = Math.max(0, failed - filled.size)
+          }
+        } catch { /* 快照也失败时保留原错误，交给退避 */ }
+      }
+      state.lastRefreshAttemptAt = now().getTime()
+      state.refreshErrors = errors.slice(-30)
+      state.pendingHistory = pending.slice(-30)
       state.lastRefreshOk = failed === 0
+      if (failed === 0) {
+        state.lastRefreshSuccessAt = state.lastRefreshAttemptAt
+        state.refreshErrors = []
+      }
       if (failed === 0 && state.lastErrorSource === 'refresh') {
         state.lastError = null
         state.lastErrorSource = null
@@ -711,6 +811,43 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     return 4 * 60 * 60 * 1000
   }
   const backoffMs = (n) => Math.min(REFRESH_MS * Math.pow(2, Math.max(0, n - 1)), 6 * 60 * 60 * 1000)
+  /** 下一个工作日 15:15（不建节假日表，只用于 UI 预计时间）。 */
+  const nextCloseWindow = (d = now()) => {
+    const cursor = new Date(d)
+    for (let i = 0; i < 8; i += 1) {
+      const candidate = new Date(cursor)
+      candidate.setHours(15, 15, 0, 0)
+      const wd = candidate.getDay()
+      if (candidate.getTime() > d.getTime() && wd >= 1 && wd <= 5) return candidate.getTime()
+      cursor.setDate(cursor.getDate() + 1)
+      cursor.setHours(0, 0, 0, 0)
+    }
+    return null
+  }
+  /** 下一次日线刷新的预计时间；已确认且无计划时返回下一个收盘窗口。 */
+  const nextRefreshAt = () => {
+    const t = now().getTime()
+    if (state.pausedUntil && state.pausedUntil > t) return state.pausedUntil
+    const target = closedTradingDay(now())
+    const lastDate = state.lastDate || Object.values(state.bars).reduce(
+      (latest, bars) => (bars?.length && bars[bars.length - 1].date > (latest || '') ? bars[bars.length - 1].date : latest),
+      null,
+    )
+    const settledAt = target ? Date.parse(`${target}T15:10:00+08:00`) : NaN
+    const closeDataReady = target !== null && lastDate >= target && Number(state.updatedAt || 0) >= settledAt
+    // 日线已经定稿：不再按 2h/4h 反复扫描，下一次只等下一个 15:15 收盘窗口。
+    if (closeDataReady) return nextCloseWindow(now())
+    const minutes = now().getHours() * 60 + now().getMinutes()
+    if (minutes >= 15 * 60 + 15 && minutes < 21 * 60) {
+      const retry = state.refreshFailures ? Math.max(2 * 60 * 1000, backoffMs(state.refreshFailures)) : 2 * 60 * 1000
+      return Math.max(t, Number(state.closeRefreshAt || 0) + retry)
+    }
+    const interval = refreshIntervalMs()
+    if (!Number.isFinite(interval)) return nextCloseWindow(now())
+    const wait = state.refreshFailures ? backoffMs(state.refreshFailures) : interval
+    const base = Number(state.refreshTriedAt || 0) || Number(state.updatedAt || 0) || t
+    return Math.max(t, base + wait)
+  }
 
   const isMarketOpen = (d = now()) => {
     const wd = d.getDay() // 0=周日 … 6=周六
@@ -846,7 +983,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       state.dirty = true
     }
     if (Number.isFinite(Number(opts.riskPct)) && Number(opts.riskPct) > 0) riskPct = Number(opts.riskPct)
-    if (SIZING_PROFILES[opts.profile] && opts.profile !== state.profile) {
+    if (RUNTIME_PROFILE_KEYS.includes(opts.profile) && opts.profile !== state.profile) {
       state.profile = opts.profile
       state.confirmDay = null // 方案变了，确认手数要重算
       state.dirty = true
@@ -869,16 +1006,18 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
 
     const paused = !!state.pausedUntil && now().getTime() < state.pausedUntil
     const interval = refreshIntervalMs()
-    const stale = now().getTime() - state.updatedAt > interval
     const refreshable = (c) => {
       const v = varietyOf(c)
       return /^[A-Za-z]+$/.test(v) && !['IC', 'IF', 'IH', 'IM', 'T', 'TF', 'TL', 'TS'].includes(v.toUpperCase())
     }
-    const missing = codes.some((c) => {
-      if (!refreshable(c)) return false // 金融期货不参与日线刷新，别让它们把 missing 永久顶成 true
+    // 日线只在「上一交易日的收盘数据还没拿到」时抓；盘中不再按 2 小时做全量扫描。
+    // 已经进入「待历史」的新品种不反复触发，避免一个没有 K 线的新品种把反爬冷却拖起来。
+    const pendingCodes = new Set((state.pendingHistory || []).map((e) => e.code))
+    const bootstrapNeeded = codes.some((c) => {
+      if (!refreshable(c)) return false
       const v = varietyOf(c)
       const bars = state.bars[v]
-      return !bars || bars[bars.length - 1].date < day
+      return (!bars || bars.length < TREND_DEFAULTS.warmup) && !pendingCodes.has(c)
     })
     // 收盘确认窗口：15:15 后若数据仍是 15:10 前的快照，强制补一次刷新，
     // 避免 30 分钟节流把当日收盘分析拖到 15:30 之后。
@@ -890,14 +1029,18 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       (latest, bars) => (bars?.length && bars[bars.length - 1].date > (latest || '') ? bars[bars.length - 1].date : latest),
       null,
     )
-    const closeDataReady = cacheLastDate === closeDay && Number(state.updatedAt || 0) >= closeSettledAt
+    const closeDataReady = closeDay !== null && cacheLastDate >= closeDay &&
+      Number(state.updatedAt || 0) >= closeSettledAt
+    const needsDaily = !closeDataReady || bootstrapNeeded
+    const retryMs = state.refreshFailures ? Math.max(2 * 60 * 1000, backoffMs(state.refreshFailures)) : 2 * 60 * 1000
     const forceCloseRefresh = closeMinutes >= 15 * 60 + 15 && closeMinutes < 21 * 60 &&
       Number.isFinite(closeWindowAt) && now().getTime() >= closeWindowAt &&
-      closeDay !== null && !closeDataReady && now().getTime() - (state.closeRefreshAt || 0) >= 2 * 60 * 1000
+      closeDay !== null && !closeDataReady && !bootstrapNeeded &&
+      now().getTime() - (state.closeRefreshAt || 0) >= retryMs
     // 失败后退避：连续失败 1/2/3/4+ 次分别等 30m/1h/2h/4h（上限 6h）
     const waitMs = interval === Infinity ? Infinity : state.refreshFailures ? backoffMs(state.refreshFailures) : interval
     const due = Number.isFinite(waitMs) && now().getTime() - (state.refreshTriedAt || 0) >= waitMs
-    if (!paused && ((due && (stale || missing)) || forceCloseRefresh)) {
+    if (!paused && needsDaily && (due || forceCloseRefresh)) {
       if (forceCloseRefresh) state.closeRefreshAt = now().getTime()
       state.refreshTriedAt = now().getTime()
       await refreshDaily()
@@ -996,9 +1139,12 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       })
       const settledCount = withBars.filter((c) => {
         const b = state.bars[varietyOf(c)]
-        return b[b.length - 1].date === target
+        // 盘中缓存里已经有今天的未收盘 bar，不能要求「最后一根必须是目标日」；
+        // 只要目标日那根在序列里，就说明目标日已经抓到了。
+        return b.some((row) => row.date === target)
       }).length
-      const barSettled = state.lastDate === target && Number(state.updatedAt || 0) >= settledAt &&
+      const barSettled = state.lastDate !== null && state.lastDate >= target &&
+        Number(state.updatedAt || 0) >= settledAt &&
         withBars.length > 0 && settledCount >= Math.ceil(withBars.length * 0.9)
       if (!barSettled) {
         state.confirmPending = true
@@ -1009,6 +1155,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         state.confirmPendingDay = null
         state.confirmWindow = entryWindowText(target, now())
         confirmSweep(target, ratioOf)
+        state.confirmedAt = at
         for (const c of state.confirmed) {
           if (skippedSignal(c.code, target)) continue
           const tail = c.accepted ? '，已过组合约束' : `，不开仓（${c.reject}）`
@@ -1132,6 +1279,25 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     )
     const expectedDay = closedTradingDay(now())
     const dataStale = !!(expectedDay && state.lastDate && state.lastDate < expectedDay)
+    const settlementMinutes = now().getHours() * 60 + now().getMinutes()
+    const closeWindowOpen = settlementMinutes >= 15 * 60 + 15
+    const settlementDone = closeWindowOpen && state.confirmDay === expectedDay && !state.confirmPending
+    const settlementStatus = !closeWindowOpen
+      ? 'not-yet'
+      : settlementDone
+        ? 'done'
+        : state.confirmPending
+          ? 'pending-data'
+          : 'pending-confirm'
+    const settlement = {
+      targetDay: expectedDay,
+      confirmedDay: state.confirmDay || null,
+      confirmedAt: state.confirmedAt || null,
+      done: settlementDone,
+      pending: !settlementDone && closeWindowOpen,
+      status: settlementStatus,
+      nextRefreshAt: nextRefreshAt(),
+    }
     persistRuntime()
     return {
       ok: true,
@@ -1140,6 +1306,8 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       date: state.lastDate,
       dataSource: state.dataSource,
       dataStale,
+      settlement,
+      nextRefreshAt: settlement.nextRefreshAt,
       since: state.startDate,
       strategies: state.strategies,
       strategyCatalog: Object.values(STRATEGIES).map((s) => ({ key: s.key, label: s.label, channel: s.channel })),
@@ -1181,7 +1349,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       equity,
       profile: state.profile,
       profileLabel: (SIZING_PROFILES[state.profile] || SIZING_PROFILES.C1).label,
-      profiles: ['C1', 'C2', 'C3'].map((key) => SIZING_PROFILES[key]).filter(Boolean).map((p) => ({
+      profiles: RUNTIME_PROFILE_KEYS.map((key) => SIZING_PROFILES[key]).filter(Boolean).map((p) => ({
         key: p.key, label: p.label, riskPct: p.riskPct, maxWeightPct: p.maxWeightPct,
         maxPositions: p.maxPositions, maxSector: p.maxSector,
         maxNotionalPct: p.maxNotionalPct, maxMarginPct: p.maxMarginPct, maxRiskPct: p.maxRiskPct,
@@ -1192,6 +1360,10 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       })),
       refreshFailures: state.refreshFailures || 0,
       refreshPausedUntil: state.pausedUntil || null,
+      refreshErrors: (state.refreshErrors || []).slice(-20),
+      pendingHistory: (state.pendingHistory || []).slice(-20),
+      lastErrorSource: state.lastErrorSource || '',
+      lastRefreshSuccessAt: state.lastRefreshSuccessAt || 0,
       recent: state.recent.slice(-20),
       error: state.lastError,
     }
@@ -1227,7 +1399,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     const mult = multipliers.contracts[varietyOf(code)]
     if (!mult) return { ok: false, error: '缺少合约乘数' }
     if (Number.isFinite(Number(input.equity)) && Number(input.equity) >= 0) equity = Number(input.equity)
-    if (SIZING_PROFILES[input.profile]) activeCfg = { ...TREND_DEFAULTS, ...SIZING_PROFILES[input.profile] }
+    if (RUNTIME_PROFILE_KEYS.includes(input.profile)) activeCfg = { ...TREND_DEFAULTS, ...SIZING_PROFILES[input.profile] }
     if (!(equity > 0)) return { ok: false, error: '请先在配置里设置账户权益' }
     const sector = sectorOf ? sectorOf(code) : '其他'
     const candidate = {

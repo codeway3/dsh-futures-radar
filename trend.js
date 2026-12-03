@@ -43,7 +43,8 @@ export const REBOUND_CONFIG = {
   stopMode: 'fixed',  // 辅2 保持 5% 固定止损
 }
 
-/** 定仓方案：C1 默认，C2 仅作观察（更激进） */
+/** 定仓方案：运行时只暴露 C1 保守 / C3 小账户；C2 仅保留给历史回测脚本。 */
+export const RUNTIME_PROFILE_KEYS = ['C1', 'C3']
 export const SIZING_PROFILES = {
   C1: {
     key: 'C1', label: 'C1 保守',
@@ -74,7 +75,7 @@ export const SIZING_PROFILES = {
 
 /**
  * 策略注册表：多个信号源共享同一套账户、持仓、任务和确认。
- * - breakout：主策略，使用当前 C1/C2/C3 定仓配置；
+ * - breakout：主策略，使用当前 C1/C3 定仓配置；
  * - rebound：辅2，使用自己的 REBOUND_CONFIG 生成信号，定仓/组合仍走账户配置。
  */
 export const STRATEGIES = {
@@ -92,7 +93,7 @@ export const STRATEGIES = {
 export const DEFAULT_STRATEGY_KEYS = ['breakout', 'rebound']
 
 /**
- * 建仓止损：默认 5% 固定；C1/C2 用「55 日破位 + 0.3ATR 缓冲」，
+ * 建仓止损：默认 5% 固定；C1/C3 用「55 日破位 + 0.3ATR 缓冲」，
  * 结构位落在入场错误一侧时退回 1.5ATR；距离限制在 0.5%–8%。
  */
 export function entryStopPrice(row, entryPrice, dir, cfg = TREND_DEFAULTS) {

@@ -98,7 +98,9 @@ cap. That lifts the trade count from 182 to 257 (~21.7/year) while keeping the 2
 500k still buys one lot of CU/SN/AG. The cost is a higher drawdown (24.1% vs 19.1%), and actual max
 concurrency is still 3 — the 12 slots are a ceiling, not a target.
 
-## Sizing profiles (C1 default / C2 observation / C3 small account)
+C2 is kept only in the historical backtest script and is no longer available at runtime.
+
+## Sizing profiles (C1 default / C3 small account)
 
 Open the left-sidebar **Trend Radar** entry → **Config**. Enter dynamic account equity; risk per trade
 is fixed by the profile:
@@ -106,30 +108,28 @@ is fixed by the profile:
 | Profile | Risk/trade | Portfolio notional | Portfolio margin | Portfolio risk | Notes |
 |---|---|---|---|---|---|
 | **C1 conservative (default)** | 1.0% | 150% | 30% | 5% | Structural stop + 0.3ATR; at 500k CU/SN/AG size to 0 |
-| **C2 observation** | 1.5% | 200% | 40% | 8% | More aggressive, comparison only |
 | **C3 small account** | 2.5% | 250% | 40% | 12% | 12 positions / 3 per sector; at 500k, 1 lot of CU/SN/AG; 100% single-name notional cap |
 
 ```
 stop distance = broken 55-day level + 0.3ATR (falls back to 1.5ATR when the level is on the wrong side, 1%–8%)
-position size = min(risk/trade ÷ stop distance, notional cap; C1/C2 50%, C3 100%)
+position size = min(risk/trade ÷ stop distance, notional cap; C1 50%, C3 100%)
 lots          = min(notional budget ÷ contract, risk budget ÷ per-lot risk)   (rounded down)
 ```
 
-### Parallel strategies (phase 1, shared account)
+### Signal sources (shared account)
 
-Two strategy sources are registered:
+This is not two accounts. Two entry rules run against one real-position set and one set of portfolio
+limits:
 
-- `breakout` — main strategy, uses the active C1/C2/C3 sizing profile;
+- `breakout` — main strategy, uses the active C1/C3 sizing profile;
 - `rebound` — right-side confirmation after a sharp drop, with its own signal/stop config but the
   same account sizing.
 
-Toggle them in **Config → Parallel strategies**. Phase 1 shares one account:
+Toggle them in **Config → Signal sources**. At least one is required; enabling both is allowed:
 
-- one shared set of **manually confirmed real positions**, tasks, confirmations and skips;
-- strategy-replay positions are no longer created or shown, and never affect portfolio,
-  holding checks or next-day tasks;
 - same code + same direction is merged into one task tagged `breakout + rebound`;
 - opposite directions are a strategy conflict: no automatic entry, only a rejection record;
+- one shared set of **manually confirmed real positions**, tasks, confirmations and skips;
 - a code already held manually is never opened again;
 - every task/confirmation carries a `strategy` tag.
 
@@ -180,7 +180,7 @@ npm run selftest:trend:monitor    # alert logic (incl. runtime end-to-end)
 The left-sidebar **Trend Radar** icon opens the main page with two tabs:
 
 - **Signals**: status, positions (lots/actual risk/margin), 0-lot signals, next-day tasks, close confirmation, recent alerts;
-- **Config**: account equity, sizing profile (C1/C2/C3), parallel strategies, included/excluded varieties.
+- **Config**: account equity, sizing profile (C1/C3), signal sources, included/excluded varieties.
 
 There is no standalone settings page, enable switch or quiet hours any more; removing the plugin stops it.
 
@@ -188,19 +188,25 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 - Sources: EastMoney weighted index (daily klines), Sina real-time snapshots.
 - Daily cache: `~/.dsh/futures-radar/trend-daily.json`. Refreshes are incremental (only the last 30 days
-  once history exists): every 2 hours while the market is open and every 30 minutes in the 15:00–18:00
-  settlement window, every 4 hours otherwise, and not on weekends once the day's confirmation is done. Failed
-  refreshes back off 30m → 1h → 2h → 4h (capped at 6h). Requests are spaced 1–2s apart; after 3
-  consecutive failed refreshes the plugin trips a breaker (6h, then 12h, then 24h).
+  once history exists). Daily bars are only fetched while the target trading day is not settled: one
+  attempt after 15:15, then 30m → 1h → 2h → 4h backoff (capped at 6h); stop as soon as the close is
+  settled. There is no 2h/4h full-universe intraday sweep. Requests are spaced 1–2s apart; after 3
+  consecutive failed refreshes the plugin trips a breaker (6h, then 12h, then 24h). The Signals tab
+  shows the next daily refresh time (normally the next 15:15) and per-code failure reasons. When the
+  EastMoney K-line endpoint is anti-bot blocked, the close path first uses the **futsseapi full-market
+  contract snapshot** (five exchange requests) and computes the weighted bar by open interest; per-variety
+  push2his calls are reserved for history gaps. A newly listed variety with no cached history is marked
+  **pending history**, excluded from failure/breaker counts, and joins the strategy only after enough
+  samples exist.
+- Close task: after 15:15, confirmation completes only when the cache was refreshed after 15:10 and at
+  least 90% of varieties with enough history contain the target day's bar. An in-progress bar for the
+  current day no longer blocks confirmation of the previous trading day. The Signals tab shows whether
+  today's close task is done, pending data, or before 15:15.
 - The weighted index is not tradeable; stops are intraday-touch fills with gap opens honoured; limit-up
   / limit-down days are not special-cased; 2R is a hint, real exits use MA20 / TRIX / fixed stop / time.
 - Price mapping: alert levels convert weighted-index levels to the main contract using
   `prev settlement / weighted prev close`, falling back to 1:1 when the ratio is outside 0.8–1.25.
   Historical positions use the current ratio (entry-day ratios are not stored).
-- Close confirmation: targets the most recent **closed** trading day. It runs after 15:15 and also
-  back-fills when the app is opened after 21:00 or at the weekend. It requires the daily cache to be
-  refreshed after 15:10 and at least 90% of refreshable varieties to carry that day's bar; otherwise
-  the panel shows "confirmation pending". A trading day is confirmed once and restarts do not re-push.
 - Trading-day attribution: the night session starting at 21:00 belongs to the **next** trading day
   (Friday night → next Monday); 00:00–02:30 still belongs to that day. Dedupe, confirmation and
   journal dates follow this rule. Exchange holidays are not modelled — check them manually.

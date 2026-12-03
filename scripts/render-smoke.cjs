@@ -119,6 +119,10 @@ let ok = 0
 for (const r of registered) {
   try {
     const html = ReactDOMServer.renderToString(React.createElement(r.component, {}))
+    if (html.includes('frr-area-confirm')) {
+      if (html.includes('.frr-area-confirm>div')) throw new Error('收盘确认卡片仍命中宽泛的 >div 选择器')
+      if (!html.includes('.frr-area-confirm>.frr-confirm-body')) throw new Error('收盘确认卡片缺少 frr-confirm-body 选择器')
+    }
     ok++
     console.log('  5) 渲染 ' + r.id + ' ✓ 产出 ' + html.length + ' 字符: ' + html.slice(0, 100).replace(/\n/g, ' '))
   } catch (e) {

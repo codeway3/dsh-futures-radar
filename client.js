@@ -29,6 +29,8 @@ window.__ModuleLoader__.load({
       } catch (e) {
         /* 忽略 */
       }
+      // C2 只保留在历史回测里；旧配置保存过 C2 时迁移到 C1。
+      if (out.profile !== 'C1' && out.profile !== 'C3') out.profile = 'C1'
       cfgMemo = out
       return out
     }
@@ -255,6 +257,13 @@ window.__ModuleLoader__.load({
       equity: 0,
       refreshFailures: 0,
       refreshPausedUntil: null,
+      refreshErrors: [],
+      pendingHistory: [],
+      error: '',
+      lastErrorSource: '',
+      lastRefreshSuccessAt: 0,
+      nextRefreshAt: 0,
+      settlement: null,
       state: 'idle',
     }
 
@@ -318,6 +327,13 @@ window.__ModuleLoader__.load({
           open: !!json.open,
           equity: Number(json.equity) || 0,
           refreshPausedUntil: json.refreshPausedUntil || null,
+          refreshErrors: Array.isArray(json.refreshErrors) ? json.refreshErrors : [],
+          pendingHistory: Array.isArray(json.pendingHistory) ? json.pendingHistory : [],
+          error: json.error || '',
+          lastErrorSource: json.lastErrorSource || '',
+          lastRefreshSuccessAt: Number(json.lastRefreshSuccessAt) || 0,
+          nextRefreshAt: Number(json.nextRefreshAt) || 0,
+          settlement: json.settlement || null,
           profiles: Array.isArray(json.profiles) ? json.profiles : [],
           strategies: Array.isArray(json.strategies) ? json.strategies : [],
           strategyCatalog: Array.isArray(json.strategyCatalog) ? json.strategyCatalog : [],
@@ -516,6 +532,13 @@ window.__ModuleLoader__.load({
       .frr-badge b{color:var(--dsw-alias-label-primary,#e6e8eb);font-weight:600;font-size:13px;font-variant-numeric:tabular-nums}
       .frr-badge span{color:var(--dsw-alias-label-quaternary,#6b7280)}
       .frr-badge.warn b{color:#e8a44c}
+      .frr-refresh-alert{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:baseline;
+        margin:-4px 0 12px;padding:7px 10px;border-radius:8px;font-size:11.5px;line-height:1.5;
+        color:var(--dsw-alias-label-tertiary,#868c94);
+        border:1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary,#e05252) 28%, transparent);
+        background:color-mix(in srgb, var(--dsw-alias-state-error-primary,#e05252) 7%, transparent)}
+      .frr-refresh-alert b{color:var(--dsw-alias-state-error-primary,#e05252);font-weight:600}
+      .frr-refresh-alert span{min-width:0}
       /* 固定两栏 + 同行等高：列数与行高都不随容器宽度跳变，模块间不留参差空隙 */
       .frr-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:stretch}
       .frr-panel{display:flex;flex-direction:column;background:var(--dsw-alias-bg-l1,#1b1c1f);
@@ -547,7 +570,7 @@ window.__ModuleLoader__.load({
       .frr-dashboard .frr-manual-list{flex:1 1 auto;min-height:0;overflow:auto;padding-right:2px}
       .frr-dashboard .frr-list.scroll{max-height:none}
       .frr-dashboard .frr-actions{flex:1 1 auto;min-height:0;overflow:auto;align-content:start;padding-right:2px}
-      .frr-dashboard .frr-area-confirm>div{display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
+      .frr-dashboard .frr-area-confirm>.frr-confirm-body{display:flex;flex-direction:column;min-height:0;flex:1 1 auto}
       .frr-dashboard .frr-area-confirm .frr-list{flex:1 1 auto;min-height:0;overflow:auto}
       .frr-dashboard .frr-empty{min-height:0}
       .frr-panel-head{display:flex;align-items:center;gap:9px;margin-bottom:8px;
@@ -1089,11 +1112,33 @@ window.__ModuleLoader__.load({
       // 顶部状态徽章：把原来一长串 "·" 拼接拆成独立可读的指标。
       const activeProfile = (state.profiles || []).find((p) => p.key === (state.profile || cfg.profile))
       const maxPositions = activeProfile?.maxPositions || 8
+      const settlement = state.settlement || null
+      const settlementText = !settlement
+        ? '—'
+        : settlement.done
+          ? (settlement.confirmedAt ? `已完成 ${timeText(settlement.confirmedAt)}` : '已完成')
+          : settlement.status === 'pending-data'
+            ? '待数据定稿'
+            : settlement.status === 'pending-confirm'
+              ? '待确认'
+              : '未到 15:15'
+      const nextRefreshText = state.refreshPausedUntil && state.refreshPausedUntil > Date.now()
+        ? `暂停至 ${dateTimeText(state.refreshPausedUntil)}`
+        : state.nextRefreshAt
+          ? dateTimeText(state.nextRefreshAt)
+          : '无计划'
+      const refreshIssue = state.error || (state.refreshErrors || []).length
+      const refreshDetail = (state.refreshErrors || []).slice(-3)
+        .map((e) => `${e.code || '—'} ${e.reason || '未知错误'}`).join('；') || state.error || '未知错误'
+      const refreshSource = state.lastErrorSource === 'quotes' ? '行情' : '日线'
       const badges = [
         { label: '状态', value: stateText, warn: state.state === 'stale' || state.state === 'closed' },
         { label: '权益', value: cfg.equity ? `${(cfg.equity / 10000).toFixed(0)} 万` : '未设置', warn: !cfg.equity },
         state.date ? { label: '数据日', value: state.date, warn: state.dataStale } : null,
         { label: '数据源', value: state.dataSource === 'main' ? '主连' : '加权', warn: state.dataStale },
+        { label: '下次日线', value: nextRefreshText, warn: !!state.refreshFailures || !!state.refreshPausedUntil },
+        state.pendingHistory.length ? { label: '待历史', value: state.pendingHistory.length, warn: false } : null,
+        { label: '今日收盘任务', value: settlementText, warn: settlement ? !settlement.done : true },
         { label: '持仓', value: `${positions.length}/${maxPositions}` },
         state.since ? { label: '监控起点', value: state.since } : null,
         state.refreshFailures ? { label: '刷新失败', value: state.refreshFailures, warn: true } : null,
@@ -1115,7 +1160,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'frr-set-desc' },
-              '加权指数日线突破策略：盘后出任务，盘中提醒触发 / 收盘确认 / 止损止盈。本地计算，数据来自东财与新浪。',
+              '加权指数日线突破：15:15 后确认收盘任务；数据在 15:10 后定稿且 90% 品种更新才完成，未完成前明日任务不视为结算结果。盘中负责触发、止损止盈提醒。',
             ),
           ),
           h(
@@ -1138,6 +1183,14 @@ window.__ModuleLoader__.load({
                     h('span', null, b.label), h('b', null, String(b.value))),
                 ),
               ),
+              refreshIssue
+                ? h('div', { className: 'frr-refresh-alert' },
+                    h('b', null, state.refreshFailures ? `数据刷新失败 ${state.refreshFailures} 次` : '数据刷新异常'),
+                    h('span', null, `原因（${refreshSource}）：${refreshDetail}`),
+                    h('span', null, `下次尝试：${nextRefreshText}`),
+                    state.lastRefreshSuccessAt ? h('span', null, `上次成功：${dateTimeText(state.lastRefreshSuccessAt)}`) : null,
+                  )
+                : null,
               h(
                 'div',
                 { className: 'frr-dashboard' },
@@ -1313,7 +1366,7 @@ window.__ModuleLoader__.load({
                   { title: `收盘确认${state.confirmDay ? ' · ' + state.confirmDay : ''}`, count: confirmed.length, className: 'frr-area-confirm' },
                   h(
                     'div',
-                    null,
+                    { className: 'frr-confirm-body' },
                     state.confirmWindow ? h('p', { className: 'frr-note' }, '入场：' + state.confirmWindow) : null,
                     h(
                       'div',
@@ -1412,7 +1465,7 @@ window.__ModuleLoader__.load({
                     { className: 'frr-field-ctrl' },
                     (state.profiles && state.profiles.length
                       ? state.profiles
-                      : [{ key: 'C1', label: 'C1 保守' }, { key: 'C2', label: 'C2 观察' }]
+                      : [{ key: 'C1', label: 'C1 保守' }, { key: 'C3', label: 'C3 小账户' }]
                     ).map((p) =>
                       h('button', {
                         key: p.key,
@@ -1420,13 +1473,13 @@ window.__ModuleLoader__.load({
                         onClick: () => setProfileDraft(p.key),
                       }, p.label),
                     ),
-                    h('span', { className: 'frr-hint' }, 'C1 默认；C2 仅作对比'),
+                    h('span', { className: 'frr-hint' }, 'C1 保守（默认）/ C3 小账户（更高风险）'),
                   ),
                 ),
                 h(
                   'div',
                     { className: 'frr-field' },
-                    h('span', { className: 'frr-field-label' }, '并行策略'),
+                    h('span', { className: 'frr-field-label' }, '信号源'),
                     h(
                       'div',
                       { className: 'frr-field-ctrl' },
@@ -1446,7 +1499,7 @@ window.__ModuleLoader__.load({
                           },
                         }, s.label)
                       }),
-                      h('span', { className: 'frr-hint' }, '共享持仓/任务/确认；同品种反向视为冲突'),
+                      h('span', { className: 'frr-hint' }, '至少启用一个；两个共用真实持仓和资金，同向合并，反向冲突'),
                     ),
                 ),
               ),

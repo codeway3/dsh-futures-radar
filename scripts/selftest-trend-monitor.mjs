@@ -746,7 +746,7 @@ await testAsync('runtime：周末已确认后不再刷新日线', async () => {
   assert.equal(sat.confirmDay, '2026-11-13', '确认日不应变化')
 })
 
-await testAsync('runtime：盘中刷新间隔为 2 小时', async () => {
+await testAsync('runtime：盘中不重复拉已定稿日线', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt14-'))
   const file = path.join(tmp, 'cache.json')
@@ -773,10 +773,10 @@ await testAsync('runtime：盘中刷新间隔为 2 小时', async () => {
     startFile: path.join(tmp, 'start.json'),
   })
   await rt.tick() // 09:30，距 08:00 仅 1.5 小时
-  assert.equal(calls, 0, '盘中 2 小时内不应刷新')
+  assert.equal(calls, 0, '盘中不应拉已定稿日线')
   clock = new Date('2026-11-13T10:05:00+08:00') // 2h05
   await rt.tick()
-  assert.equal(calls, 1, '满 2 小时应刷新一次')
+  assert.equal(calls, 0, '盘中已定稿日线不重复全量刷新')
 })
 
 await testAsync('runtime：刷新失败后按退避间隔重试', async () => {
@@ -784,14 +784,14 @@ await testAsync('runtime：刷新失败后按退避间隔重试', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt13-'))
   const file = path.join(tmp, 'cache.json')
   const closes = Array.from({ length: 140 }, (_, i) => 100 + 0.3 * i)
-  const endDate = new Date('2026-11-13')
+  const endDate = new Date('2026-11-12')
   const bars = closes.map((c, i) => {
     const d = new Date(endDate); d.setDate(d.getDate() - (closes.length - 1 - i))
     const o = i ? closes[i - 1] : c
     return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.2, l: Math.min(o, c) - 0.2, v: 6000 }
   })
   fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-13T15:20:00+08:00').getTime(), bars: { RB: bars } }))
-  let clock = new Date('2026-11-13T18:30:00+08:00')
+  let clock = new Date('2026-11-13T19:25:00+08:00')
   let calls = 0
   const rt = createTrendRuntime({
     codes: ['RB0'],
@@ -805,11 +805,13 @@ await testAsync('runtime：刷新失败后按退避间隔重试', async () => {
     suppressFile: path.join(tmp, 'suppress.json'),
     startFile: path.join(tmp, 'start.json'),
   })
-  await rt.tick() // 18:30 距 15:20 超过 3 小时，但不足 4 小时 → 不刷
-  assert.equal(calls, 0, '收盘 4 小时窗口内不应刷新')
-  clock = new Date('2026-11-13T19:25:00+08:00') // 4h05
-  await rt.tick()
-  assert.equal(calls, 1, '超过 4 小时应尝试一次')
+  const b = await rt.tick()
+  assert.equal(calls, 1, '收盘后未定稿应尝试一次')
+  assert.equal(b.refreshFailures, 1)
+  assert.match(String(b.error), /upstream down/)
+  assert.equal(b.refreshErrors[0].code, 'RB0')
+  assert.ok(b.nextRefreshAt >= clock.getTime(), '应给出下一次刷新时间')
+  assert.ok(b.settlement, '应返回收盘任务状态')
   clock = new Date('2026-11-13T19:30:00+08:00')
   await rt.tick()
   assert.equal(calls, 1, '失败后 30 分钟内不应重试')
@@ -895,6 +897,74 @@ await testAsync('runtime：刷新成功后清除失败计数与熔断', async ()
   const ok = await rt.tick() // 成功
   assert.equal(ok.refreshFailures, 0, '成功后失败计数应清零')
   assert.equal(ok.refreshPausedUntil, null, '成功后不应有熔断')
+})
+
+await testAsync('runtime：无历史的新品种刷新失败只记待历史', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-new-'))
+  const clock = new Date('2026-11-27T10:00:00+08:00')
+  const rt = createTrendRuntime({
+    codes: ['LI0'],
+    catalogByCode: new Map([['LI0', { label: '氢氧化锂' }]]),
+    sectorOf: () => '新兴',
+    fetchSnapshots: async () => [{ code: 'LI0', last: 70000, quoteAt: clock.getTime() }],
+    fetchBars: async () => { throw new Error('fetch failed') },
+    now: () => clock,
+    journal: { write: () => true },
+    cacheFile: path.join(tmp, 'cache.json'),
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const body = await rt.tick()
+  assert.equal(body.refreshFailures, 0, '无历史不应计入连续失败')
+  assert.equal(body.refreshErrors.length, 0, '无历史不应进入硬失败列表')
+  assert.equal(body.pendingHistory[0].code, 'LI0', '应标记为待历史')
+  assert.equal(body.error, null, '无历史不应把整轮刷新标成错误')
+})
+
+await testAsync('runtime：LI 东财日线单位自动归一化', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-li-scale-'))
+  const file = path.join(tmp, 'cache.json')
+  const end = new Date('2026-11-26')
+  const bars = Array.from({ length: 140 }, (_, i) => {
+    const d = new Date(end); d.setDate(d.getDate() - (139 - i))
+    return { date: d.toISOString().slice(0, 10), o: 68, c: 68.4, h: 68.6, l: 67.9, v: 1000 }
+  })
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-26T16:00:00+08:00').getTime(), bars: { LI: bars } }))
+  const rt = createTrendRuntime({
+    codes: ['LI0'],
+    catalogByCode: new Map([['LI0', { label: '氢氧化锂' }]]),
+    sectorOf: () => '新兴',
+    fetchSnapshots: async () => [{ code: 'LI0', last: 68400, quoteAt: new Date('2026-11-26T16:00:00+08:00').getTime() }],
+    fetchBars: async () => [],
+    now: () => new Date('2026-11-26T16:00:00+08:00'),
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  assert.equal(rt.state.bars.LI.at(-1).c, 68400, 'LI 的 68.4 应归一化为 68400')
+})
+
+await testAsync('eastmoney：全市场快照按持仓量合成加权日线', async () => {
+  const { fetchEastmoneyMarketDaily } = await import('../eastmoney.js')
+  const at = Date.parse('2026-12-02T15:00:00+08:00') / 1000
+  const rows = [
+    { dm: 'RB2701', spsj: at, o: 100, h: 110, l: 90, p: 105, ccl: 100, vol: 10 },
+    { dm: 'RB2705', spsj: at, o: 200, h: 220, l: 180, p: 210, ccl: 300, vol: 20 },
+  ]
+  const r = await fetchEastmoneyMarketDaily({
+    markets: ['test'],
+    fetchImpl: async () => ({ ok: true, json: async () => ({ list: rows }) }),
+  })
+  const bar = r.bars.get('RB')
+  assert.equal(bar.date, '2026-12-02')
+  assert.ok(Math.abs(bar.o - 175) < 1e-9, `open=${bar.o}`)
+  assert.ok(Math.abs(bar.h - 192.5) < 1e-9, `high=${bar.h}`)
+  assert.ok(Math.abs(bar.l - 157.5) < 1e-9, `low=${bar.l}`)
+  assert.ok(Math.abs(bar.c - 183.75) < 1e-9, `close=${bar.c}`)
+  assert.equal(bar.v, 30)
 })
 
 await testAsync('runtime：只使用手动真实仓，不生成策略回放仓', async () => {
@@ -1043,6 +1113,7 @@ await testAsync('runtime：多策略开关与共享任务标签', async () => {
   })
   const both = await rt.tick({ equity: 1000000, strategies: 'breakout,rebound' })
   assert.deepEqual(both.strategies, ['breakout', 'rebound'])
+  assert.deepEqual(both.profiles.map((p) => p.key), ['C1', 'C3'], '运行时只暴露 C1/C3')
   assert.ok(both.strategyCatalog.some((s) => s.key === 'breakout'))
   assert.ok((both.tasks || []).every((t) => ['breakout', 'rebound'].includes(t.strategy)), '共享任务应带策略标签')
   const onlyRebound = await rt.tick({ equity: 1000000, strategies: 'rebound' })

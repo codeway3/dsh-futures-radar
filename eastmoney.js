@@ -176,3 +176,111 @@ export async function fetchEastmoneyQuoteBar(varLower, { timeoutMs = 8000, fetch
     return null
   }
 }
+
+const MARKET_IDS = Object.freeze({
+  shfe: '113',
+  dce: '114',
+  czce: '115',
+  gfex: '225',
+  ine: '142',
+})
+
+const easternDate = (seconds) => {
+  const d = new Date((Number(seconds) || 0) * 1000 + 8 * 60 * 60 * 1000)
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`
+}
+
+/**
+ * 全市场快照兜底：东财 push2his K 线被反爬时，`futsseapi` 的合约快照仍然可用。
+ * 一次按交易所拉全合约，按持仓量合成品种的当日 OHLC（与加权指数同口径），
+ * 只用于补「今天这一根」，不拿它伪造历史。
+ *
+ * @returns {Promise<{bars: Map<string, object>, date: string|null, failedMarkets: string[]}>}
+ */
+export async function fetchEastmoneyMarketDaily({
+  markets = Object.values(MARKET_IDS),
+  timeoutMs = 20000,
+  fetchImpl = fetch,
+} = {}) {
+  const bars = new Map()
+  const failedMarkets = []
+  let latestDate = null
+  for (const market of markets) {
+    const list = []
+    try {
+      for (let page = 0; page < 4; page += 1) {
+        const q = new URLSearchParams({
+          orderBy: 'dm',
+          sort: 'asc',
+          pageIndex: String(page),
+          pageSize: '500',
+          _: String(Date.now()),
+        })
+        const res = await fetchImpl(`https://futsseapi.eastmoney.com/list/${market}?${q}`, {
+          headers: {
+            'User-Agent': UA,
+            Referer: 'https://qhweb.eastmoney.com/',
+            Accept: '*/*',
+          },
+          signal: AbortSignal.timeout?.(timeoutMs),
+        })
+        if (!res.ok) throw new Error(`futsseapi ${market} ${res.status}`)
+        const json = await res.json()
+        const rows = Array.isArray(json?.list) ? json.list : []
+        list.push(...rows)
+        if (rows.length < 500) break
+      }
+    } catch (err) {
+      failedMarkets.push(`${market}:${String(err?.message || err)}`)
+      continue
+    }
+    for (const row of list) {
+      const m = /^([A-Za-z]{1,2})(\d{3,4})$/.exec(String(row?.dm || ''))
+      if (!m) continue
+      const variety = m[1].toUpperCase()
+      const o = Number(row.o)
+      const h = Number(row.h)
+      const l = Number(row.l)
+      const c = Number(row.p)
+      const oi = Number(row.ccl)
+      if (![o, h, l, c].every((n) => Number.isFinite(n) && n > 0) || !(oi > 0)) continue
+      const date = easternDate(row.spsj || row.utime)
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+      if (!bars.has(variety)) {
+        bars.set(variety, { date, oi: 0, o: 0, h: 0, l: 0, c: 0, v: 0 })
+      }
+      const acc = bars.get(variety)
+      if (date > acc.date) {
+        // 跨市场/跨合约日期不一致时，只保留最新交易日，避免混日。
+        acc.date = date
+        acc.oi = 0
+        acc.o = 0
+        acc.h = 0
+        acc.l = 0
+        acc.c = 0
+        acc.v = 0
+      }
+      if (date !== acc.date) continue
+      acc.oi += oi
+      acc.o += o * oi
+      acc.h += h * oi
+      acc.l += l * oi
+      acc.c += c * oi
+      acc.v += Number(row.vol) || 0
+      if (!latestDate || date > latestDate) latestDate = date
+    }
+  }
+  const out = new Map()
+  for (const [variety, acc] of bars) {
+    if (!(acc.oi > 0)) continue
+    out.set(variety, {
+      date: acc.date,
+      o: acc.o / acc.oi,
+      h: acc.h / acc.oi,
+      l: acc.l / acc.oi,
+      c: acc.c / acc.oi,
+      v: acc.v,
+    })
+  }
+  return { bars: out, date: latestDate, failedMarkets }
+}

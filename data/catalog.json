@@ -640,6 +640,14 @@
     "liquid": true
   },
   {
+    "code": "LI0",
+    "name": "氢氧化锂连续",
+    "label": "氢氧化锂",
+    "exchange": "gfex",
+    "exchangeLabel": "广期所",
+    "liquid": true
+  },
+  {
     "code": "PD0",
     "name": "钯连续",
     "label": "钯",
