@@ -221,6 +221,42 @@ await testAsync('runtime：收盘确认 + 手数计算（mock 大涨放量）', 
   assert.ok(typeof body.confirmWindow === 'string' && body.confirmWindow.includes('夜盘'), '应给出具体入场窗口')
 })
 
+await testAsync('runtime：无权益时无法定仓必须拒绝，不能显示已过约束', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-nolots-'))
+  const file = path.join(tmp, 'cache.json')
+  const closes = Array.from({ length: 140 }, (_, i) => 100 * Math.exp(0.004 * i + 0.00002 * i * i))
+  const todayStr = '2026-11-11'
+  const fixedNow = () => new Date('2026-11-11T15:20:00+08:00')
+  const endDate = new Date(todayStr)
+  const bars = closes.map((c, i) => {
+    const d = new Date(endDate); d.setDate(d.getDate() - (closes.length - 1 - i))
+    const o = i ? closes[i - 1] : c
+    return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.15, l: Math.min(o, c) - 0.15, v: 6000 }
+  })
+  bars[bars.length - 1].v = 30000
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date(todayStr + 'T15:20:00+08:00').getTime(), bars: { RB: bars } }))
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [{ code: 'RB0', last: closes[closes.length - 1], quoteAt: fixedNow().getTime() }],
+    fetchBars: async () => bars,
+    now: fixedNow,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const body = await rt.tick({ equity: 0 })
+  assert.ok(!(body.tasks || []).some((t) => t.code === 'RB0' && t.action === 'open'), '无权益不应生成开仓任务')
+  const c = (body.confirmed || []).find((x) => x.code === 'RB0')
+  assert.ok(c, '应保留信号用于展示拒绝原因')
+  assert.equal(c.accepted, false, '无权益的确认必须被拒绝')
+  assert.equal(c.lots, 0, '无法定仓应归一为 0 手')
+  assert.match(String(c.reject), /无法定仓|权益/, '应给出无法定仓原因')
+})
+
 await testAsync('runtime：日线未更新时不生成收盘确认（新鲜度守卫）', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt3-'))
@@ -367,7 +403,7 @@ await testAsync('runtime：确认信号与宿主任务同源（板块上限拒�
     suppressFile: path.join(tmp, 'suppress.json'),
     startFile: path.join(tmp, 'start.json'),
   })
-  const body = await rt.tick()
+  const body = await rt.tick({ equity: 1000000 })
   assert.equal(body.confirmed.length, 3, '三个都应出确认')
   const ok = body.confirmed.filter((c) => c.accepted)
   const no = body.confirmed.filter((c) => !c.accepted)
@@ -416,7 +452,7 @@ await testAsync('runtime：单品种日线未定稿时显式列为未确认', as
     suppressFile: path.join(tmp, 'suppress.json'),
     startFile: path.join(tmp, 'start.json'),
   })
-  const body = await rt.tick()
+  const body = await rt.tick({ equity: 1000000 })
   assert.equal(body.confirmPending, false, '9/10 应判定定稿')
   assert.ok(!body.confirmed.some((c) => c.code === 'A0'), '过期品种不应出现在确认里')
   const u = body.unconfirmed.find((x) => x.code === 'A0')
@@ -455,7 +491,7 @@ await testAsync('runtime：辅2 反弹开仓也进入收盘确认', async () => 
     suppressFile: path.join(tmp, 'suppress.json'),
     startFile: path.join(tmp, 'start.json'),
   })
-  const body = await rt.tick()
+  const body = await rt.tick({ equity: 1000000 })
   const rb = body.confirmed.find((c) => c.code === 'RB0')
   assert.ok(rb, '辅2 反弹应出现在确认里')
   assert.equal(rb.channel, 'rebound', '应标记为辅2通道')
@@ -669,6 +705,38 @@ test('mergeBars：同日覆盖、按日期排序', () => {
   )
   assert.deepEqual(m.map((b) => b.date), ['2026-11-10', '2026-11-11', '2026-11-12'])
   assert.equal(m[1].c, 3, '同日应被新值覆盖')
+})
+
+test('mergeBars：同日覆盖时保留新来源', () => {
+  const m = mergeBars(
+    [{ date: '2026-11-11', c: 2, source: 'kline' }],
+    [{ date: '2026-11-11', c: 3, source: 'snapshot' }],
+  )
+  assert.equal(m[0].c, 3)
+  assert.equal(m[0].source, 'snapshot')
+})
+
+await testAsync('runtime：旧缓存无来源标 unknown，health 可汇总来源', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-source-'))
+  const file = path.join(tmp, 'cache.json')
+  fs.writeFileSync(file, JSON.stringify({
+    updatedAt: Date.now(),
+    bars: { RB: [{ date: '2026-11-11', o: 1, h: 1, l: 1, c: 1, v: 1 }] },
+  }))
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [],
+    fetchBars: async () => [],
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  assert.equal(rt.state.bars.RB[0].source, 'unknown')
+  assert.deepEqual(rt.barSourceSummary(1), { RB: { kline: 0, snapshot: 0, quote: 0, unknown: 1 } })
 })
 
 await testAsync('runtime：增量刷新只拉最近 30 天', async () => {
@@ -1087,11 +1155,40 @@ await testAsync('runtime：手动仓占用组合风险并阻止同品种自动�
   assert.equal(tooBig.ok, false, '手动输入超大仓位必须被组合/资金上限拒绝')
   const noEquity = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.9, lots: 1, equity: 0 })
   assert.equal(noEquity.ok, false, '未设置权益时不能确认持仓')
-  const opened = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.9, lots: 1, equity: 100000 })
+  const opened = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.95, lots: 1, equity: 100000 })
   assert.equal(opened.ok, true)
   const body = await rt.tick({ equity: 100000 })
   assert.equal(body.positions.length, 1, '手动仓应保留')
   assert.ok((body.tasks || []).every((t) => t.code !== 'RB0' || t.action === 'close'), '不应再生成同品种自动开仓任务')
+})
+
+await testAsync('runtime：手动止损距离出界必须拒绝，不能静默改写', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-manual-stop-'))
+  const file = path.join(tmp, 'cache.json')
+  const bars = mkBars(rising())
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: Date.now(), bars: { RB: bars } }))
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [{ code: 'RB0', last: bars[bars.length - 1].c, quoteAt: Date.now() }],
+    fetchBars: async () => bars,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const px = bars[bars.length - 1].c
+  const tooClose = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.999, lots: 1, equity: 1000000 })
+  assert.equal(tooClose.ok, false, '0.1% 止损必须拒绝')
+  assert.match(String(tooClose.error), /止损过近/, '应提示止损过近')
+  const tooFar = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.85, lots: 1, equity: 1000000 })
+  assert.equal(tooFar.ok, false, '15% 止损必须拒绝')
+  assert.match(String(tooFar.error), /止损过远/, '应提示止损过远')
+  const ok = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.95, lots: 1, equity: 1000000 })
+  assert.equal(ok.ok, true, '5% 止损应通过')
+  assert.equal(ok.position.stopPrice, px * 0.95, '不得改变用户输入的止损')
 })
 
 await testAsync('runtime：多策略开关与共享任务标签', async () => {
@@ -1151,7 +1248,7 @@ await testAsync('runtime：收盘后报价冻结仍能出真实仓 exit', async 
     startFile: path.join(tmp, 'start.json'),
   })
   const px = bars[bars.length - 2].c
-  const opened = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.9, lots: 1, equity: 1000000 })
+  const opened = rt.manualOpen({ code: 'RB0', dir: 1, entryPrice: px, stop: px * 0.95, lots: 1, equity: 1000000 })
   assert.equal(opened.ok, true)
   const body = await rt.tick({ equity: 1000000 })
   assert.equal(body.confirmDay, '2026-11-25')

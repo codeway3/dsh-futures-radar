@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Market Radar",
-    "description": "Burst-move radar for all futures continuous contracts, with a small bottom-right alert; data from Sina Finance."
+    "description": "Futures trend radar: moving averages, channel, volume and close confirmation for continuous contracts, with a small bottom-right alert; data from Sina Finance and Eastmoney daily bars."
   }
 }

@@ -108,6 +108,8 @@ export function apply(ctx) {
             tasks: (trendRuntime.state.tasks || []).length,
             strategies: trendRuntime.state.strategies,
             error: trendRuntime.state.lastError,
+            barSources: trendRuntime.barSourceSummary(5),
+            replacedBars: (trendRuntime.state.replacedBars || []).slice(-20),
           } : null,
         })
         return

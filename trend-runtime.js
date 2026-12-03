@@ -233,6 +233,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     loadedAt: 0,
     refreshing: null,
     bars: {},          // var → bars
+    replacedBars: [],  // 被新来源覆盖的原 bar（保留 OHLC + 来源，便于事后对账）
     updatedAt: 0,
     lastDate: null,
     dataSource: 'weighted', // 当前只使用东财加权指数，禁止与主连混写
@@ -327,12 +328,19 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         state.bars = raw.bars
         let scaled = false
         for (const v of Object.keys(state.bars)) {
+          const bars = state.bars[v]
+          if (Array.isArray(bars)) {
+            for (const bar of bars) {
+              if (bar && !bar.source) bar.source = 'unknown'
+            }
+          }
           const normalized = normalizeBarScale(v, state.bars[v])
           if (normalized !== state.bars[v]) {
             state.bars[v] = normalized
             scaled = true
           }
         }
+        if (Array.isArray(raw.replacedBars)) state.replacedBars = raw.replacedBars.slice(-1000)
         state.updatedAt = Number(raw.updatedAt) || 0
         if (sanitizeBarScales(state.bars).length) state.updatedAt = 0
         if (scaled) save()
@@ -376,10 +384,29 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     }
   }
 
+  /** 记录被覆盖的原 bar；只做对账，不参与信号计算。 */
+  function recordReplaced(code, oldBar, replacedBy) {
+    if (!oldBar || !oldBar.date) return
+    state.replacedBars.push({
+      ...oldBar,
+      code,
+      source: oldBar.source || 'unknown',
+      replacedAt: now().getTime(),
+      replacedBy,
+    })
+    if (state.replacedBars.length > 1000) state.replacedBars = state.replacedBars.slice(-1000)
+  }
+
   function save() {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true })
-      fs.writeFileSync(file, JSON.stringify({ updatedAt: state.updatedAt, bars: state.bars }))
+      const tmp = `${file}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({
+        updatedAt: state.updatedAt,
+        bars: state.bars,
+        replacedBars: state.replacedBars.slice(-1000),
+      }))
+      fs.renameSync(tmp, file)
     } catch (err) {
       logger?.warn?.(`futures-radar: 趋势缓存写入失败 ${String(err)}`)
     }
@@ -528,6 +555,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           if (snapBar && prev && prev.length >= TREND_DEFAULTS.warmup && snapBar.date === targetDay) {
             const last = prev[prev.length - 1]
             if (!last || snapBar.date >= last.date) {
+              if (last && snapBar.date === last.date) recordReplaced(code, last, 'snapshot')
               state.bars[v] = snapBar.date === last.date
                 ? [...prev.slice(0, -1), snapBar]
                 : mergeBars(prev, [snapBar])
@@ -554,6 +582,8 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             const bars = normalizeBarScale(v, await fetchBars(v.toLowerCase(), { begin: ymd(begin), end: ymd(end), since }))
             if (bars && bars.length) {
               if (prev) {
+                const last = prev[prev.length - 1]
+                if (last && bars.some((b) => b.date === last.date)) recordReplaced(code, last, 'kline')
                 state.bars[v] = mergeBars(prev, bars)
                 changed++
               } else if (bars.length > TREND_DEFAULTS.warmup) {
@@ -585,6 +615,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
                 }
               }
               delete fallback.prevClose
+              if (fallback.date === lastBar.date) recordReplaced(code, lastBar, 'quote')
               state.bars[v] = fallback.date === lastBar.date
                 ? [...prev.slice(0, -1), fallback]
                 : mergeBars(prev, [fallback])
@@ -621,6 +652,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             if (!prev || prev.length < TREND_DEFAULTS.warmup || !bar) continue
             const last = prev[prev.length - 1]
             if (!last || bar.date < last.date) continue
+            if (bar.date === last.date) recordReplaced(code, last, 'snapshot')
             state.bars[v] = bar.date === last.date
               ? [...prev.slice(0, -1), bar]
               : mergeBars(prev, [bar])
@@ -666,10 +698,21 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     // 先给任务算手数：0 手不占组合名额，让后面的可执行品种补位
     const sizeTask = (t, row, stopCfg, sizeCfg = stopCfg) => {
       const mult = multipliers.contracts[varietyOf(t.code)]
-      if (!(equity > 0) || !mult || !t.dir) return { ...t, lots: null }
+      if (!(equity > 0) || !mult || !t.dir) {
+        const reason = !(equity > 0) ? '账户权益未设置' : !mult ? '缺少合约乘数' : '方向无效'
+        return { ...t, lots: 0, unallocatable: true, allocReason: reason }
+      }
       const stop = stopLevel(row, { dir: t.dir, entryPrice: row.c }, stopCfg)
       const size = positionLots({ entryPrice: row.c, stopPrice: stop, equity, riskPct: sizeCfg.riskPct, maxWeightPct: sizeCfg.maxWeightPct, multiplier: mult })
-      return { ...t, lots: size?.lots ?? null, entryRef: row.c, stop, multiplier: mult }
+      const lots = size?.lots ?? 0
+      return {
+        ...t,
+        lots,
+        entryRef: row.c,
+        stop,
+        multiplier: mult,
+        ...(lots > 0 ? {} : { unallocatable: true, allocReason: '当前权益/风险预算不足' }),
+      }
     }
     const lastRows = new Map()
     let illiquid = 0
@@ -916,7 +959,12 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const size = equity > 0 && mult
         ? positionLots({ entryPrice: entryMain, stopPrice: estStop, equity, riskPct: activeCfg.riskPct, maxWeightPct: activeCfg.maxWeightPct, multiplier: mult })
         : null
-      if (size && size.lots === 0) { accepted = false; reject = '0 手（当前权益/风险预算不足）' }
+      if (!size || size.lots === 0) {
+        accepted = false
+        reject = !mult ? '无法定仓：缺少合约乘数'
+          : !(equity > 0) ? '无法定仓：账户权益未设置'
+            : '0 手（当前权益/风险预算不足）'
+      }
       // 明日开盘前先给出可执行的参考三价：开仓参考、止损、2R 止盈
       const risk = Math.abs(entryMain - estStop)
       const tp = roundPrice(sig > 0 ? entryMain + 2 * risk : entryMain - 2 * risk, code)
@@ -927,7 +975,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       confirmed.push({
         code, name, day, dir: sig, channel: 'main', strategy: 'breakout',
         strategies: openTask?.strategies || ['breakout'], close: row.c, closeMain: entryMain, vr: row.vr, multiplier: mult,
-        entryRef: entryMain, stop: estStop, tp, risk, riskYuan, estStop, ratio: r, lots: size?.lots ?? null,
+        entryRef: entryMain, stop: estStop, tp, risk, riskYuan, estStop, ratio: r, lots: size?.lots ?? 0,
         riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
         accepted, reject,
       })
@@ -1401,6 +1449,17 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     if (Number.isFinite(Number(input.equity)) && Number(input.equity) >= 0) equity = Number(input.equity)
     if (RUNTIME_PROFILE_KEYS.includes(input.profile)) activeCfg = { ...TREND_DEFAULTS, ...SIZING_PROFILES[input.profile] }
     if (!(equity > 0)) return { ok: false, error: '请先在配置里设置账户权益' }
+    // 手动仓的止损是风险边界，不能用策略侧的 1%–8% 钳制去静默改写。
+    // 用户可改买入价，因此止损距离可能被改出区间；两端都拒绝，避免放宽后实亏放大。
+    const minStopPct = Number.isFinite(activeCfg.minStopPct) ? activeCfg.minStopPct : 1
+    const maxStopPct = Number.isFinite(activeCfg.maxStopPct) ? activeCfg.maxStopPct : 8
+    const distPct = Math.abs(stopPrice - entryPrice) / entryPrice * 100
+    if (distPct < minStopPct - 0.01) {
+      return { ok: false, error: `止损过近（${distPct.toFixed(2)}% < ${minStopPct}%），跳空与滑点会让实际亏损远超风险预算，请调整买入价或止损` }
+    }
+    if (distPct > maxStopPct + 0.01) {
+      return { ok: false, error: `止损过远（${distPct.toFixed(2)}% > ${maxStopPct}%），单手风险超出方案区间，请调整买入价或止损` }
+    }
     const sector = sectorOf ? sectorOf(code) : '其他'
     const candidate = {
       code, sector, dir, lots,
@@ -1470,5 +1529,20 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
   load()
   seedSeen()
   seedRecent()
-  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose, manualSkip, resetStart }
+  /** 最近 N 根 bar 的来源分布，供 health/对账用；不参与信号。 */
+  function barSourceSummary(limit = 5) {
+    const out = {}
+    for (const [v, bars] of Object.entries(state.bars || {})) {
+      if (!Array.isArray(bars) || !bars.length) continue
+      const counts = { kline: 0, snapshot: 0, quote: 0, unknown: 0 }
+      for (const bar of bars.slice(-limit)) {
+        const source = bar?.source || 'unknown'
+        counts[source] = (counts[source] || 0) + 1
+      }
+      out[v] = counts
+    }
+    return out
+  }
+
+  return { tick, state, file, refreshDaily, rebuild, manualOpen, manualClose, manualSkip, resetStart, barSourceSummary }
 }

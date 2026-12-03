@@ -75,7 +75,7 @@ function parseKlines(klines) {
   const bars = []
   for (const line of Array.isArray(klines) ? klines : []) {
     const [date, o, c, h, l, v] = String(line).split(',')
-    const bar = { date, o: Number(o), c: Number(c), h: Number(h), l: Number(l), v: Number(v) }
+    const bar = { date, o: Number(o), c: Number(c), h: Number(h), l: Number(l), v: Number(v), source: 'kline' }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
     if (![bar.o, bar.c, bar.h, bar.l].every(Number.isFinite)) continue
     bars.push(bar)
@@ -169,6 +169,7 @@ export async function fetchEastmoneyQuoteBar(varLower, { timeoutMs = 8000, fetch
       l: Number(row.f16),
       v: Number(row.f5),
       prevClose: Number(row.f18),
+      source: 'quote',
     }
     if (![bar.o, bar.c, bar.h, bar.l].every((n) => Number.isFinite(n) && n > 0)) return null
     return bar
@@ -280,6 +281,7 @@ export async function fetchEastmoneyMarketDaily({
       l: acc.l / acc.oi,
       c: acc.c / acc.oi,
       v: acc.v,
+      source: 'snapshot',
     })
   }
   return { bars: out, date: latestDate, failedMarkets }
