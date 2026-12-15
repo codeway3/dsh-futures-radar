@@ -22,9 +22,10 @@ import { sectorOf } from '../sectors.js'
 import {
   TREND_DEFAULTS, SIZING_PROFILES, computeSeries, positionLots,
 } from '../trend.js'
+import { buildCloseIndex, markToMarketCurve } from './lib/equity-curve.mjs'
+import { readDatasetJson } from './lib/datasets.mjs'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-const CACHE = path.join(ROOT, 'tmp', 'cache-main-10y.json')
 const MULT = path.join(ROOT, 'data', 'multipliers.json')
 const TRACKED = path.join(ROOT, 'data', 'catalog.json')
 const CFFEX = new Set(['IC', 'IF', 'IH', 'IM', 'T', 'TF', 'TS', 'TL'])
@@ -41,7 +42,7 @@ const PROFILE = (() => {
 const varietyOf = (code) => String(code).replace(/\d+$/, '')
 
 function load() {
-  const cache = JSON.parse(fs.readFileSync(CACHE, 'utf8'))
+  const cache = readDatasetJson('main-daily')
   const mult = JSON.parse(fs.readFileSync(MULT, 'utf8')).contracts
   const catalog = JSON.parse(fs.readFileSync(TRACKED, 'utf8'))
   const nameOf = new Map(catalog.map((c) => [varietyOf(c.code), c.label || c.name || c.code]))
@@ -116,7 +117,7 @@ function collectTrades(bars, mult, nameOf, cfg, { zThreshold = 3, holdDays = 5 }
   return trades.sort((a, b) => (a.entryDate < b.entryDate ? -1 : a.entryDate > b.entryDate ? 1 : 0))
 }
 
-function simulate(trades, cfg, startEquity) {
+function simulate(trades, cfg, startEquity, closeIndex) {
   const accepted = []
   const open = []
   let cash = startEquity
@@ -160,49 +161,14 @@ function simulate(trades, cfg, startEquity) {
   }
   closeUpTo('9999-12-31')
 
-  const lastClose = new Map()
-  const dates = new Set()
-  for (const t of accepted) dates.add(t.entryDate)
-  for (const t of trades) dates.add(t.exitDate)
-  const dayList = [...dates].filter(Boolean).sort()
-  let peak = startEquity
-  let maxDD = 0
-  const byCode = new Map()
-  for (const t of trades) {
-    if (!byCode.has(t.var)) byCode.set(t.var, new Map())
-    const m = byCode.get(t.var)
-    if (!m.has(t.entryDate)) m.set(t.entryDate, t.entryPrice)
-    if (!m.has(t.exitDate)) m.set(t.exitDate, t.exitPrice)
-  }
-  let realizedCash = startEquity
-  const pending = accepted.slice().sort((a, b) => (a.exitDate < b.exitDate ? -1 : 1))
-  let cursor = 0
-  for (const day of dayList) {
-    while (cursor < pending.length && pending[cursor].exitDate <= day) {
-      realizedCash += pending[cursor].pnl
-      cursor += 1
-    }
-    let mtm = 0
-    for (const t of accepted) {
-      if (t.entryDate <= day && day < t.exitDate) {
-        const c = lastClose.get(t.var) ?? t.entryPrice
-        mtm += t.lots * t.multiplier * (c - t.entryPrice) * t.dir
-      }
-      const c = byCode.get(t.var)?.get(day)
-      if (c) lastClose.set(t.var, c)
-    }
-    const marked = realizedCash + mtm
-    peak = Math.max(peak, marked)
-    maxDD = Math.min(maxDD, marked / peak - 1)
-  }
+  // 逐日盯市曲线：区间内每个交易日按各品种收盘价盯市（不再只取进出场两点）。
+  const { maxDD, years } = markToMarketCurve({ accepted, closeIndex, startEquity })
 
   const wins = accepted.filter((t) => t.pnl > 0)
   const losses = accepted.filter((t) => t.pnl <= 0)
   const grossWin = wins.reduce((a, t) => a + t.pnl, 0)
   const grossLoss = Math.abs(losses.reduce((a, t) => a + t.pnl, 0))
-  const finalEquity = realizedCash
-  const days = dayList.length ? (Date.parse(dayList[dayList.length - 1]) - Date.parse(dayList[0])) / 86400000 : 0
-  const years = Math.max(days / 365.25, 1 / 12)
+  const finalEquity = cash
   const yearly = new Map()
   for (const t of accepted) {
     const y = t.entryDate.slice(0, 4)
@@ -230,6 +196,7 @@ function simulate(trades, cfg, startEquity) {
 }
 
 const { bars, mult, nameOf } = load()
+const closeIndex = buildCloseIndex(bars)
 const profile = SIZING_PROFILES[PROFILE] || SIZING_PROFILES.C3
 const cfg = { ...TREND_DEFAULTS, ...profile }
 const variants = [
@@ -242,7 +209,7 @@ const variants = [
 console.log(`\n  ATR 均值回归回测 · ${PROFILE} · 初始权益 ${START.toLocaleString()} · 主连日线\n`)
 for (const v of variants) {
   const trades = collectTrades(bars, mult, nameOf, cfg, { zThreshold: v.z, holdDays: v.hold })
-  const r = simulate(trades, cfg, START)
+  const r = simulate(trades, cfg, START, closeIndex)
   const y2017 = r.yearly['2017']
   const y2022 = r.yearly['2022']
   console.log(`  ${v.label.padEnd(14)} 交易 ${String(r.trades).padStart(4)} · 胜率 ${r.winRatePct.toFixed(1)}% · PF ${r.profitFactor ? r.profitFactor.toFixed(2) : '—'} · 年化 ${r.annualizedPct >= 0 ? '+' : ''}${r.annualizedPct.toFixed(1)}% · DD ${r.maxDrawdownPct.toFixed(1)}% · 2017 ${Number.isFinite(y2017) ? (y2017 >= 0 ? '+' : '') + y2017.toFixed(1) + '%' : '—'} · 2022 ${Number.isFinite(y2022) ? (y2022 >= 0 ? '+' : '') + y2022.toFixed(1) + '%' : '—'}`)

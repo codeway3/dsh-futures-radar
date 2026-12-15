@@ -6,7 +6,7 @@
  *
  * 两种布局：
  *   商品：0=name 1=HHMMSS 8=last 10=prevSettle 13=hold 14=volume 17=date
- *   CFFEX：0=open 3=last 4=volume 6=hold 13=prevSettle 36=date 37=HH:MM:SS，最后一段=中文名
+ *   CFFEX：0=open 3=last 4=volume 6=hold 14=prevSettle 36=date 37=HH:MM:SS，最后一段=中文名
  * CFFEX 用「首段是纯数字 + 末段含中文」自动识别。
  */
 
@@ -64,7 +64,7 @@ export function parseSnapshotLine(line, receivedAt = Date.now()) {
     code,
     name: cffex ? tail : f[0] || code,
     last,
-    prevSettle: num(cffex ? f[13] : f[10]),
+    prevSettle: num(cffex ? f[14] : f[10]),
     volume: num(cffex ? f[4] : f[14]),
     hold: num(cffex ? f[6] : f[13]),
     quoteAt: parseQuoteTime(cffex, f),

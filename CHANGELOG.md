@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Added
+
+- 2026–2027 交易日历；超出覆盖范围时 `calendar.covered=false` 并降级为只跳周末。
+- 雷达 CI：语法检查、全部自测和渲染冒烟。
+- P1 刷新异常测试与 calendar 覆盖测试。
+- 回测数据集指纹清单 `data/backtest-datasets.json`（sha256 / 字节数 / 覆盖区间 / 取数命令），
+  配套 `scripts/fetch-backtest-data.py`、`scripts/aggregate-weekly.py` 与校验工具
+  `scripts/backtest-data.mjs`（`npm run backtest:data`）。
+- 逐日盯市权益曲线自测（`scripts/selftest-equity-curve.mjs`），锁住持仓期浮亏必须计入最大回撤。
+
+### Fixed
+
+- 后台日线刷新 reject 不再静默吞掉：写入 `lastRefreshOk`、`lastError`，并正常累加失败次数/熔断。
+- 同步刷新异常同样进入失败计数，不再绕过 `finishRefresh`。
+- 中金所快照昨结算改用 `f14`，修正涨跌幅锚点。
+- 手动真实仓的入场价/止损价不再重复乘主连比价，避免同仓止损位被二次缩放。
+- 实盘开仓任务改用 `planVariety` 状态机，避免回测已持仓、实盘又按最新一根重复开仓。
+- 快照替换同日末根前校验成交量和高低点，半截快照不再覆盖更完整的 bar。
+- 刷新失败/成功时间、退避与熔断状态持久化，重启后继续遵守退避。
+- 回测辅2通道修复：`backtest-profiles.mjs` 曾把单根 bar 传给 `reboundSignal`，辅2 恒为 0 笔。
+  修正后 C1/C2/C3 均为主策略+辅2，交易数与绩效已重跑（C3 257→555 笔）。
+- 回测最大回撤改为逐日盯市：旧口径每个品种只取进出场两个价格点，持仓期浮亏不进回撤，
+  最大回撤被系统性低估。三份回测共用 `scripts/lib/equity-curve.mjs`，缺价沿用上限 10 个交易日。
+- 实盘 `planVariety` 的 `fromDate` 之前信号现在仍消耗去重窗口，与 CLI/回测一致。
+- 配对回测成本改为两腿合计 0.002（原 0.004 多算一倍），回撤改为逐日盯市。
+
+### Changed
+
+- 盘中已有监控位后的日线刷新改为后台执行，避免一次上游抓取阻塞行情/提醒请求。
+- 兼容声明升级到 DSH `0.3.0-rc.2`（React 19 客户端运行时），版本 `0.1.4`。
+- 雷达设计稿归档到本仓库 `docs/radar-design.md`。
+- 回测年化分母收紧为成交交易的持有区间（C3 年化 +15.9%→+16.1%）；交易数、胜率、PF 不变。
+- 回测脚本改从数据集清单取数：缺文件时报出取数命令，指纹漂移时告警
+  （`RADAR_VERIFY_DATA=1` 时直接报错）。
+
 ## 0.1.3 — 2026-11-25
 
 ### Fixed

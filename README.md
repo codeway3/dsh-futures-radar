@@ -34,7 +34,7 @@ range and failed-breakout filters did not survive out-of-sample testing, so they
 Cross-sectional momentum evaluation: [docs/xs-momentum.md](docs/xs-momentum.md) (Chinese) — 20/60/120/250-day
 long-short variants were not profitable, and all were negative in 2017.
 ATR mean-reversion evaluation: [docs/atr-reversion.md](docs/atr-reversion.md) (Chinese) — win rate reached
-55%, but PF was only 0.46 and max drawdown −86% to −97%.
+55%, but PF was only 0.46 and max drawdown −87% to −97%.
 Pairs evaluation: [docs/pairs.md](docs/pairs.md) (Chinese) — only SF/SM was positive on main-continuous
 data, and it turned negative on weighted indices.
 The SAR stop variant was retracted after a look-ahead fix (PF 1.14 vs 1.39); the default is now the
@@ -89,16 +89,49 @@ jq -r 'select(.code=="RB0") | [.day,.kind,.price,.text] | @tsv' \
 
 | Profile | Trades | Win rate | PF | Annualized | Max drawdown | Ending equity |
 |---|---:|---:|---:|---:|---:|---:|
-| C1 | 589 | 30.1% | 1.41 | +9.2% | −19.1% | 1.375M |
-| C2 | 684 | 29.1% | 1.25 | +8.1% | −28.9% | 1.231M |
-| **C3** | **257** | **31.1%** | **1.82** | **+15.9%** | **−24.1%** | **2.753M** |
+| C1 | 679 | 33.7% | 1.42 | +9.6% | −26.3% | 1.437M |
+| C2 | 677 | 34.1% | 1.62 | +13.8% | −31.9% | 2.224M |
+| **C3** | **555** | **33.3%** | **1.33** | **+12.1%** | **−41.7%** | **1.872M** |
 
 C3 now uses 12 concurrent positions, 3 per sector, 250% portfolio notional and a 12% portfolio risk
-cap. That lifts the trade count from 182 to 257 (~21.7/year) while keeping the 2.5% per-trade risk, so
-500k still buys one lot of CU/SN/AG. The cost is a higher drawdown (24.1% vs 19.1%), and actual max
-concurrency is still 3 — the 12 slots are a ceiling, not a target.
+cap. That lifts the trade count from 182 to 555 (~47/year) while keeping the 2.5% per-trade risk, so
+500k still buys one lot of CU/SN/AG. The cost is a higher drawdown (41.7% vs 26.3%), and actual max
+concurrency is still 4 — the 12 slots are a ceiling, not a target.
 
 C2 is kept only in the historical backtest script and is no longer available at runtime.
+
+**Drawdown caliber:** the equity curve is marked **daily** — every trading day in the window revalues
+open positions at each variety's close (a missing day carries the previous close forward, capped at
+10 trading days) instead of only updating equity on exit days.
+
+**Rebound fix:** the old `backtest-profiles.mjs` passed a single bar to `reboundSignal`, so the
+rebound channel always produced 0 trades. The C1/C2/C3 table above now includes both main and rebound;
+it is not directly comparable with the main-only tables in `docs/pa-strategy.md` and
+`docs/atr-reversion.md`.
+
+### Reproducing the backtest data
+
+The backtest datasets (weighted index / main-contract dailies) are large and come from an upstream
+source, so they are **not committed**; what is committed is the **fetch command + fingerprint**
+(`data/backtest-datasets.json`):
+
+```sh
+# 1) verify the local data still matches the recorded fingerprints (exit 1 if missing/drifted)
+npm run backtest:data
+
+# 2) rebuild the data with the recorded command (weighted-daily needs only the python3 stdlib)
+python3 scripts/fetch-backtest-data.py --dataset weighted-daily
+python3 scripts/fetch-backtest-data.py --dataset main-daily      # requires akshare
+
+# 3) re-run the backtest
+npm run backtest
+```
+
+- A fingerprint mismatch means the upstream data changed (or the local copy was edited): the numbers
+  must then be re-evaluated instead of quoted from the table above.
+- The weekly backup `tmp/cache-weekly-agg.json` is aggregated from the dailies and can be rebuilt
+  byte-for-byte with `python3 scripts/aggregate-weekly.py`.
+- A missing dataset now fails with the fetch command instead of a raw `ENOENT` stack.
 
 ## Sizing profiles (C1 default / C3 small account)
 
@@ -170,7 +203,7 @@ Default output (monitoring scope only):
 
 ```sh
 npm run check                     # syntax
-npm run selftest                  # 28 strategy + 30 alert tests
+npm run selftest                  # 30 strategy + 48 alert + 9 mark-to-market tests
 npm run selftest:trend            # strategy logic
 npm run selftest:trend:monitor    # alert logic (incl. runtime end-to-end)
 ```
@@ -218,7 +251,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 22+ and **DSH 0.2.2-rc.5** (a build that provides the `webServer` service).
+Requires Node.js 24.22.3+ / 26.13.1+ and **DSH 0.3.0-rc.2** (a build that provides the `webServer` service).
 
 1. Link or copy this package into the profile's `node_modules`:
 

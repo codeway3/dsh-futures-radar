@@ -1,0 +1,93 @@
+{
+  "schema": 1,
+  "updatedAt": "2026-12-07",
+  "note": "回测数据集指纹。数据文件体积大（单份 12MB+）且由上游抓取而来，不进仓库；入库的是「取数命令 + 指纹」。重建数据：python3 scripts/fetch-backtest-data.py --dataset <id>；校验：node scripts/backtest-data.mjs。指纹不一致 = 上游数据已变或本地被改动，回测数字需重新评估。",
+  "datasets": [
+    {
+      "id": "weighted-daily",
+      "file": "tmp/cache-weighted-10y.json",
+      "required": true,
+      "bytes": 12473824,
+      "sha256": "54c200db592fa25e0e221285e20d9414a73151ef82f5921ce0e42ff48a3e65d0",
+      "varieties": 61,
+      "bars": 175860,
+      "dateFrom": "2015-01-05",
+      "dateTo": "2026-11-10",
+      "source": "东方财富 push2his kline：secid=159.<var>fi, klt=101(日线), fqt=1(前复权), beg=20150101, end=20261110",
+      "fetch": "python3 scripts/fetch-backtest-data.py --dataset weighted-daily",
+      "requires": "python3 标准库（无第三方依赖）",
+      "usedBy": [
+        "scripts/backtest-profiles.mjs",
+        "scripts/backtest-pa.mjs",
+        "scripts/backtest-xs-momentum.mjs",
+        "scripts/backtest-pairs.mjs --data=weighted"
+      ]
+    },
+    {
+      "id": "main-daily",
+      "file": "tmp/cache-main-10y.json",
+      "required": true,
+      "bytes": 13912330,
+      "sha256": "660c343684528ebb4140819d313e70a0bb6a0a6de46601b032134d76baf0b701",
+      "varieties": 69,
+      "bars": 151974,
+      "dateFrom": "2015-01-05",
+      "dateTo": "2026-11-09",
+      "source": "新浪主连日线（akshare futures_main_sina，symbol=<var>0, 20150101→20261110）；含 IC/IF/IH/IM/T/TF/TL/TS 中金所合约",
+      "fetch": "python3 scripts/fetch-backtest-data.py --dataset main-daily",
+      "requires": "python3 + akshare（pip install akshare）",
+      "usedBy": [
+        "scripts/backtest-atr-reversion.mjs",
+        "scripts/backtest-pairs.mjs"
+      ]
+    },
+    {
+      "id": "weighted-weekly",
+      "file": "tmp/cache-weekly-10y.json",
+      "required": false,
+      "bytes": 672790,
+      "sha256": "7a600ba48f3fb59aa76055055c135572b12a6d802e84b4ee1ff7f9aa64bb22f8",
+      "varieties": 21,
+      "bars": 7342,
+      "dateFrom": "2015-01-08",
+      "dateTo": "2026-11-06",
+      "source": "东方财富 push2his kline：secid=159.<var>fi, klt=102(周线), fqt=1(前复权)",
+      "fetch": "python3 scripts/fetch-backtest-data.py --dataset weighted-weekly",
+      "requires": "python3 标准库（无第三方依赖）",
+      "usedBy": [],
+      "note": "抓取时被东财限流，只覆盖 21/61 品种，当前没有脚本引用；重建后品种数通常大于本值，指纹会变。"
+    },
+    {
+      "id": "weekly-agg",
+      "file": "tmp/cache-weekly-agg.json",
+      "required": false,
+      "bytes": 2891144,
+      "sha256": "f558115c3e50b3f52ba8cc196fcef509cc839c585f6fa1aa3dbf434d6d7f8cef",
+      "varieties": 61,
+      "bars": 28776,
+      "dateFrom": "2015-01-08",
+      "dateTo": "2026-11-10",
+      "source": "由 weighted-daily 日线按自然周聚合（o=首开 h=最高 l=最低 c=末收 v=合计 n=根数，date=该周最后交易日）",
+      "fetch": "python3 scripts/fetch-backtest-data.py --dataset weighted-daily && python3 scripts/aggregate-weekly.py",
+      "requires": "python3 标准库（先有 weighted-daily 日线缓存）",
+      "usedBy": [],
+      "note": "日线聚合的零网络依赖备份；聚合脚本见 scripts/aggregate-weekly.py，实测可逐字节重建本文件（指纹一致）。"
+    },
+    {
+      "id": "main-5min",
+      "file": "tmp/cache-5min.json",
+      "required": false,
+      "bytes": 6748764,
+      "sha256": "c0e38c4b1dff1ff05021fdc6f9b50fa1268702a72bb5a2a8277c4511c112a5d7",
+      "varieties": 69,
+      "bars": 70587,
+      "dateFrom": "2026-10-08",
+      "dateTo": "2026-11-10",
+      "source": "新浪主连 5 分钟线（akshare futures_zh_minute_sina, period=5）",
+      "fetch": "python3 scripts/fetch-backtest-data.py --dataset main-5min",
+      "requires": "python3 + akshare（pip install akshare）",
+      "usedBy": [],
+      "note": "近 1 个月 5 分钟线，用于滑点/执行口径验证；上游只保留近期窗口，重跑必然得到不同指纹。"
+    }
+  ]
+}

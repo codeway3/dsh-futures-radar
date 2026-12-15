@@ -14,9 +14,9 @@
  *   node scripts/backtest-pairs.mjs [--data=main|weighted] [--entry=2] [--exit=0.5]
  */
 
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readDatasetJson } from './lib/datasets.mjs'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DATA = (() => {
@@ -31,7 +31,7 @@ const EXIT = (() => {
   const arg = process.argv.find((a) => a.startsWith('--exit='))
   return arg ? Number(arg.slice(7)) : 0.5
 })()
-const CACHE = path.join(ROOT, 'tmp', DATA === 'weighted' ? 'cache-weighted-10y.json' : 'cache-main-10y.json')
+const CACHE_ID = DATA === 'weighted' ? 'weighted-daily' : 'main-daily'
 const LOOKBACK = 60
 const MAX_HOLD = 20
 const STOP_Z = 3.5
@@ -46,7 +46,7 @@ const PAIRS = [
 ]
 
 function load() {
-  const raw = JSON.parse(fs.readFileSync(CACHE, 'utf8'))
+  const raw = readDatasetJson(CACHE_ID)
   return raw.bars || raw
 }
 
@@ -103,7 +103,7 @@ function runPair(bars, pair) {
         const rb = eb.o / pos.entryB - 1
         const spread = pos.dir > 0 ? ra - rb : rb - ra
         const gross = 0.5 * spread
-        const cost = 2 * COST_PER_LEG_SIDE * 2 // 两腿 × 开平
+        const cost = 2 * COST_PER_LEG_SIDE // 两腿 × 开平
         const net = gross - cost
         trades.push({
           ...pos, exitDate: da, exitA: ea.o, exitB: eb.o,
@@ -143,14 +143,42 @@ function runPair(bars, pair) {
       const ra = ea.c / pos.entryA - 1
       const rb = eb.c / pos.entryB - 1
       const spread = pos.dir > 0 ? ra - rb : rb - ra
-      const net = 0.5 * spread - 2 * COST_PER_LEG_SIDE * 2
+      const net = 0.5 * spread - 2 * COST_PER_LEG_SIDE
       trades.push({ ...pos, exitDate: da, exitA: ea.c, exitB: eb.c, exitZ: zAt(dates.length - 1), exitReason: 'eod', pnlPct: net * 100, spreadPct: spread * 100 })
     }
   }
-  return summarize(trades)
+  return summarize(trades, pairMarks(trades, dates, ma, mb))
 }
 
-function summarize(trades) {
+/** 持仓期逐日盯市（价差按两腿收盘价重估），用于最大回撤。 */
+function pairMarks(trades, dates, ma, mb) {
+  let eq = 1
+  let ti = 0
+  const marks = []
+  for (const d of dates) {
+    while (ti < trades.length && trades[ti].exitDate <= d) {
+      eq *= 1 + trades[ti].pnlPct / 100
+      ti += 1
+    }
+    let marked = eq
+    const t = trades[ti]
+    if (t && t.entryDate <= d && d < t.exitDate) {
+      const a = ma.get(d)
+      const b = mb.get(d)
+      if (a && b) {
+        const ra = a.c / t.entryA - 1
+        const rb = b.c / t.entryB - 1
+        const spread = t.dir > 0 ? ra - rb : rb - ra
+        const net = 0.5 * spread - 2 * COST_PER_LEG_SIDE
+        marked = eq * (1 + net)
+      }
+    }
+    marks.push(marked)
+  }
+  return marks
+}
+
+function summarize(trades, marks = null) {
   let eq = 1
   let peak = 1
   let maxDD = 0
@@ -161,6 +189,14 @@ function summarize(trades) {
     maxDD = Math.min(maxDD, eq / peak - 1)
     const y = t.entryDate.slice(0, 4)
     yearly.set(y, (yearly.get(y) || 1) * (1 + t.pnlPct / 100))
+  }
+  if (Array.isArray(marks) && marks.length > 0) {
+    peak = 1
+    maxDD = 0
+    for (const m of marks) {
+      peak = Math.max(peak, m)
+      maxDD = Math.min(maxDD, m / peak - 1)
+    }
   }
   const wins = trades.filter((t) => t.pnlPct > 0)
   const losses = trades.filter((t) => t.pnlPct <= 0)

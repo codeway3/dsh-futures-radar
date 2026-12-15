@@ -16,12 +16,11 @@
  *   node scripts/backtest-xs-momentum.mjs [--from=2015-01-01] [--to=2026-11-30]
  */
 
-import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { readDatasetJson } from './lib/datasets.mjs'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
-const CACHE = path.join(ROOT, 'tmp', 'cache-weighted-10y.json')
 const COST_RATE = 0.001
 const FROM = (() => {
   const arg = process.argv.find((a) => a.startsWith('--from='))
@@ -35,7 +34,7 @@ const TO = (() => {
 const round = (n, d = 2) => (Number.isFinite(n) ? Number(n.toFixed(d)) : null)
 
 function load() {
-  const cache = JSON.parse(fs.readFileSync(CACHE, 'utf8'))
+  const cache = readDatasetJson('weighted-daily')
   const bars = cache.bars || {}
   const byVar = new Map()
   const dates = new Set()

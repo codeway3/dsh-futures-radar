@@ -1,6 +1,6 @@
 {
   "name": "dsh-futures-radar",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "DSH 插件：期货趋势雷达，基于加权指数的日线突破策略（临近/触发/止盈止损提醒，落盘复盘）",
   "keywords": [
     "dsh",
@@ -56,8 +56,8 @@
     "docs/pairs.md"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check eastmoney.js && node --check scripts/trend-scan.mjs && node --check scripts/backtest-profiles.mjs && node --check scripts/backtest-pa.mjs && node --check scripts/backtest-xs-momentum.mjs && node --check scripts/backtest-atr-reversion.mjs && node --check scripts/backtest-pairs.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs && node --check scripts/selftest-p1-refresh.mjs && node --check scripts/selftest-calendar.mjs",
-    "selftest": "node scripts/selftest-trend.mjs && node scripts/selftest-trend-monitor.mjs && node scripts/selftest-p1-refresh.mjs && node scripts/selftest-calendar.mjs",
+    "check": "node --check index.js && node --check client.js && node --check snapshot.js && node --check journal.js && node --check sectors.js && node --check trend.js && node --check trend-monitor.js && node --check trend-runtime.js && node --check eastmoney.js && node --check scripts/trend-scan.mjs && node --check scripts/backtest-profiles.mjs && node --check scripts/backtest-pa.mjs && node --check scripts/backtest-xs-momentum.mjs && node --check scripts/backtest-atr-reversion.mjs && node --check scripts/backtest-pairs.mjs && node --check scripts/backtest-data.mjs && node --check scripts/lib/equity-curve.mjs && node --check scripts/lib/datasets.mjs && node --check scripts/selftest-trend.mjs && node --check scripts/selftest-trend-monitor.mjs && node --check scripts/selftest-equity-curve.mjs && node --check scripts/selftest-datasets.mjs && node --check scripts/selftest-backtest-calls.mjs && node --check scripts/selftest-p1-refresh.mjs && node --check scripts/selftest-calendar.mjs",
+    "selftest": "node scripts/selftest-trend.mjs && node scripts/selftest-trend-monitor.mjs && node scripts/selftest-equity-curve.mjs && node scripts/selftest-datasets.mjs && node scripts/selftest-backtest-calls.mjs && node scripts/selftest-p1-refresh.mjs && node scripts/selftest-calendar.mjs",
     "trend": "node scripts/trend-scan.mjs",
     "backtest": "node scripts/backtest-profiles.mjs",
     "backtest:c3": "node scripts/backtest-profiles.mjs --profile=C3",
@@ -65,17 +65,20 @@
     "backtest:xs": "node scripts/backtest-xs-momentum.mjs",
     "backtest:atr": "node scripts/backtest-atr-reversion.mjs",
     "backtest:pairs": "node scripts/backtest-pairs.mjs",
+    "backtest:data": "node scripts/backtest-data.mjs",
+    "backtest:data:fetch": "python3 scripts/fetch-backtest-data.py",
+    "backtest:data:weekly": "python3 scripts/aggregate-weekly.py",
     "selftest:trend": "node scripts/selftest-trend.mjs",
     "selftest:trend:monitor": "node scripts/selftest-trend-monitor.mjs",
     "smoke": "node scripts/render-smoke.cjs"
   },
   "devDependencies": {
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "engines": {
-    "node": ">=22",
-    "dsh": "0.2.2-rc.5"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "0.3.0-rc.2"
   },
   "repository": {
     "type": "git",
@@ -98,13 +101,13 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.2.2-rc.5": "compatible"
+        "0.3.0-rc.2": "compatible"
       }
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-client-ui-conversation": "0.2.2-rc.5",
-    "react": "^18.3.1"
+    "@deepseek-ai/dsh-client-ui-conversation": "0.3.0-rc.2",
+    "react": "^19.3.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-client-ui-conversation": {

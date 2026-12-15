@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { TREND_DEFAULTS, computeSeries, admitExposure } from '../trend.js'
 import { tradingDayOf, entryWindowText, mergeBars } from '../trend-runtime.js'
+import { parseSnapshotLine } from '../snapshot.js'
 import {
   buildMonitorLevels, takeProfitPrice, evaluateOne, evaluateTicks, MONITOR_DEFAULTS,
 } from '../trend-monitor.js'
@@ -1298,6 +1299,24 @@ await testAsync('runtime：低权益下 0 手信号仍进 zeroLots 并提醒', a
   assert.ok(Number.isFinite(body.zeroLots[0].entryRef), '0 手对象必须有参考价')
   assert.ok(Number.isFinite(body.zeroLots[0].stop), '0 手对象必须有止损价')
   assert.ok(body.alerts.some((a) => a.kind === 'zero-lot'), '0 手路径应产生提醒')
+})
+
+test('CFFEX 快照字段：昨结算/持仓/开盘不串位', () => {
+  const f = new Array(50).fill('0')
+  f[0] = '3964.4'
+  f[3] = '3973.8'
+  f[6] = '137474'
+  f[13] = '3968.8'
+  f[14] = '3973.8'
+  f[15] = '153659'
+  f[36] = '2026-12-07'
+  f[37] = '11:30:00'
+  f[49] = '沪深300指数期货连续'
+  const row = parseSnapshotLine(`var hq_str_nf_IF0="${f.join(',')}";`)
+  assert.equal(row?.last, 3973.8)
+  assert.equal(row?.prevSettle, 3973.8)
+  assert.equal(row?.hold, 137474)
+  assert.equal(row?.quoteAt, Date.parse('2026-12-07T11:30:00+08:00'))
 })
 
 console.log('')

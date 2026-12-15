@@ -123,6 +123,17 @@ test('replaySeries：信号次日开盘入场', () => {
   assert.equal(trades.length, 0)
 })
 
+test('replaySeries：fromDate 之前的信号仍占用去重窗口', () => {
+  const s = computeSeries(mkBars(risingSeries()), TREND_DEFAULTS)
+  const fromDate = s[105].date
+  const { pos } = replaySeries(s, {
+    cfg: { ...TREND_DEFAULTS, dedupeDays: 20 },
+    fromDate,
+    signalFn: (_s, i) => (i === 100 || i === 110 ? 1 : 0),
+  })
+  assert.equal(pos, null, '110 的信号应被 100 的信号去重，不能因 fromDate 重新开仓')
+})
+
 test('replaySeries：盘中止损按止损价成交', () => {
   const closes = risingSeries(130)
   const s = computeSeries(mkBars(closes), TREND_DEFAULTS)

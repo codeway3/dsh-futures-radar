@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, RUNTIME_PROFILE_KEYS, STRATEGIES, DEFAULT_STRATEGY_KEYS, computeSeries, buildPlan,
-  breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionLots, admitExposure, closeExit,
+  breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionLots, admitExposure, closeExit, planVariety,
 } from './trend.js'
 import { buildMonitorLevels, evaluateOne, MONITOR_DEFAULTS } from './trend-monitor.js'
 import { fetchEastmoneyKline, fetchEastmoneyQuoteBar, fetchEastmoneyMarketDaily } from './eastmoney.js'
@@ -110,7 +110,7 @@ const nextWeekday = (d) => {
 }
 
 /**
- * 期货交易日（近似，不含节假日）：
+ * 期货交易日（2026–2027 按法定节假日表；超出范围只跳周末）：
  * - 21:00 起的夜盘属于下一个交易日（周五夜盘 → 下周一）
  * - 00:00–02:30 是前一晚夜盘的延续，仍属当天；周六凌晨属周五夜盘 → 下周一
  * - 周末白天归到下一个交易日
@@ -597,9 +597,17 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
           const snapBar = snapshot?.bars?.get(v)
           if (snapBar && prev && prev.length >= TREND_DEFAULTS.warmup && snapBar.date === targetDay) {
             const last = prev[prev.length - 1]
-            if (!last || snapBar.date >= last.date) {
-              if (last && snapBar.date === last.date) recordReplaced(code, last, 'snapshot')
-              state.bars[v] = snapBar.date === last.date
+            // 只允许“至少覆盖已有同日 bar”的快照替换末根：成交量和高低点都不能回退。
+            // 否则 15:15 时拿到的半截快照会把已经更完整的盘中/收盘 bar 改坏。
+            const sameDay = last && snapBar.date === last.date
+            const coversLast = !sameDay || (
+              Number(snapBar.v) >= Number(last.v) &&
+              Number(snapBar.h) >= Number(last.h) &&
+              Number(snapBar.l) <= Number(last.l)
+            )
+            if (!last || snapBar.date > last.date || (sameDay && coversLast)) {
+              if (sameDay) recordReplaced(code, last, 'snapshot')
+              state.bars[v] = sameDay
                 ? [...prev.slice(0, -1), snapBar]
                 : mergeBars(prev, [snapBar])
               changed += 1
@@ -814,17 +822,26 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         if (!def) continue
         const cfg = def.seriesCfg(activeCfg)
         const seriesS = key === 'breakout' ? computeSeries(bars, activeCfg) : computeSeries(bars, cfg)
-        const i = seriesS.length - 1
-        if (i < 0) continue
-        const dir = def.signal(seriesS, i, cfg)
-        if (!dir) continue
+        if (seriesS.length === 0) continue
         const sector = sectorOf ? sectorOf(code) : '其他'
+        // 与回测/CLI 同一状态机：只有 replay 推到最后一根仍判断“可开仓”时才出任务，
+        // 避免回测已经有仓、实盘却只因最后一根又出现信号而重复开仓。
+        const planned = planVariety(seriesS, {
+          cfg,
+          channel: def.channel,
+          sector,
+          fromDate: state.startDate || null,
+        })
+        if (!planned || planned.action !== 'open') continue
         const task = {
-          code, name: names.get(code) || code, sector, channel: def.channel, strategy: key, action: 'open', dir,
-          reason: key === 'breakout' ? (dir > 0 ? '通道突破做多' : '通道突破做空') : '暴跌反弹做多',
-          vr: seriesS[i].vr, close: seriesS[i].c, atrPct: seriesS[i].atrPct,
+          ...planned,
+          code, name: names.get(code) || code, sector, strategy: key, action: 'open',
+          reason: planned.reason || (key === 'breakout' ? (planned.dir > 0 ? '通道突破做多' : '通道突破做空') : '暴跌反弹做多'),
+          vr: seriesS[seriesS.length - 1].vr,
+          close: seriesS[seriesS.length - 1].c,
+          atrPct: seriesS[seriesS.length - 1].atrPct,
         }
-        const sized = sizeTask(task, seriesS[i], cfg, activeCfg)
+        const sized = sizeTask(task, seriesS[seriesS.length - 1], cfg, activeCfg)
         if (sized.lots === 0) { zeroCandidates.push(sized); continue }
         rawTasks.push(sized)
         taskCodes.add(code)
@@ -897,7 +914,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     return 4 * 60 * 60 * 1000
   }
   const backoffMs = (n) => Math.min(REFRESH_MS * Math.pow(2, Math.max(0, n - 1)), 6 * 60 * 60 * 1000)
-  /** 下一个工作日 15:15（不建节假日表，只用于 UI 预计时间）。 */
+  /** 下一个工作日 15:15（按 2026–2027 节假日表；越界只跳周末，仅用于 UI 预计时间）。 */
   const nextCloseWindow = (d = now()) => {
     const cursor = new Date(d)
     for (let i = 0; i < 8; i += 1) {
@@ -1348,9 +1365,11 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         const posMain = pos
           ? {
               dir: pos.dir,
-              entryPrice: pos.entryPrice * r,
-              stopPrice: pos.stopPrice * r,
-              initialStop: pos.entryStop * r,
+              // 手动仓录入的就是主连真实价格，不能再乘一次加权/主连比价；
+              // 只有 trigger 位来自加权指数，才需要换算到主连空间。
+              entryPrice: pos.entryPrice,
+              stopPrice: pos.stopPrice,
+              initialStop: pos.entryStop,
             }
           : null
         const out = evaluateOne({

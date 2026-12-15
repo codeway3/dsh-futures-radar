@@ -448,9 +448,13 @@ export function replaySeries(series, { cfg = TREND_DEFAULTS, signalFn = breakout
       const sig = signalFn(series, i, cfg)
       if (sig) {
         const entry = series[i + 1]
-        // 回放重置：起点日及之前只用于指标预热，不建仓
+        // 回放重置：起点日及之前只用于指标预热，不建仓。
+        // 但它们仍然消耗去重窗口——否则 runtime 传了 fromDate、CLI/回测没传，
+        // 同一根信号会出现“回测 null、实盘 open”的口径分歧。
         const beforeStart = fromDate && entry?.date && entry.date <= fromDate
-        if (!beforeStart && Number.isFinite(entry.o) && entry.o > 0) {
+        if (beforeStart) {
+          lastSignalIndex = i
+        } else if (Number.isFinite(entry.o) && entry.o > 0) {
           lastSignalIndex = i
           const stopPrice = entryStopPrice(series[i], entry.o, sig, cfg)
           pos = {
