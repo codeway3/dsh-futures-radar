@@ -8,7 +8,38 @@ session's task list; while trading it watches live quotes and alerts on **trigge
 stop / take-profit**, journalling every alert for post-trade review.
 
 > The early "30-second volume-spike" logic was removed: backtests showed it merely confirmed moves
-> after the fact (negative expectancy for every holding window). Only the trend strategy remains.
+> after the fact (negative expectancy for every holding window). The trend strategy remains, and
+> 0.2.0 adds an independent options-anomaly MVP (off by default).
+
+## Options-anomaly MVP (0.2.0)
+
+- Covers 15 active commodity option products (ranked by current open interest:
+  `m/c/eg/ma/eb/rb/i/ag/a/cf/al/ta/sr/cu/y`), separate from the trend state machine and its journal.
+- Each product automatically uses its nearest expiry without a fixed 30-day filter and tracks only the two nearest strikes on the
+  call side, the two nearest strikes on the put side, and the two largest remaining open-interest
+  contracts: 6 contracts per product.
+- Uses Sina's commodity option chain and scans every 5 seconds; the options tab shows the chain plus
+  candidate/watch states.
+- Detection uses underlying move, large option repricing, Gamma contribution, bid/ask/spread,
+  open interest and top-of-book depth. Near expiry is no longer a trigger condition; expiry-week
+  options are only colour-tagged.
+- Sina does **not** provide option volume; buy/sell sizes are shown as book depth and are never
+  treated as volume.
+- Missing bid/ask, wide spreads or low open interest produce only a watch row, never a candidate
+  alert.
+- The options tab shows each contract's blocking conditions, the post-trigger text and recent
+  triggers; the alert text includes the underlying's Chinese name, direction, selection source,
+  specific trigger checks. A contract only alerts again after its option price rises at least another
+  20% from the last alert; fixed elapsed time alone never repeats it, and no option alerts fire after close.
+- Snapshot recorder: while options are enabled and the page is running, every 5 seconds during
+  trading hours the selected contract quotes are appended to
+  `~/.dsh/futures-radar/options/snapshots/YYYY-MM-DD.ndjson.gz` (one JSON tick per line) for later
+  backtesting. It currently follows the client poll, so nothing is recorded while the page is closed.
+- After the close the options endpoint reuses the last result and does not call Sina; upstream scan
+  failures are appended to `options/errors.jsonl`.
+- Off by default; enabling it adds the options poll but keeps the existing client-driven model.
+- Discovery only: no auto-trading and no buy/sell advice. Black-76 is a scanning proxy for these
+  American-exercise options.
 
 ## Strategy at a glance
 
@@ -81,6 +112,34 @@ jq -r 'select(.type=="trend") | [.day,.kind,.code,.name,.price,.text] | @tsv' \
 jq -r 'select(.code=="RB0") | [.day,.kind,.price,.text] | @tsv' \
   ~/.dsh/futures-radar/alerts.jsonl
 ```
+
+### Options replay
+
+Options data lives under `~/.dsh/futures-radar/options/`:
+
+- `events.jsonl` — every option trigger (including repeats/re-arms) with its full text and price;
+- `snapshots/YYYY-MM-DD.ndjson.gz` — one line per 5-second tick while the page is running, with the raw quotes
+  for all 90 selected contracts; nothing is recorded while the page is closed, so gaps are expected;
+- `current-view.json` — the last complete display state, used to restore the options page after a plugin reload
+  or while the market is closed; if missing, the latest snapshot is used as a fallback;
+- `state-<product>.json` — only the last trigger time/price used for the 20% re-arm rule, not quote history.
+
+Offline replay (no radar process or network needed):
+
+```sh
+# all option triggers for a trading day
+node scripts/options-replay.mjs --date=2026-12-17
+
+# 5-second snapshot path for one product's triggered contracts, sampled every 30 seconds
+node scripts/options-replay.mjs --date=2026-12-17 --product=cu --from=09:30 --to=10:30 --step=30
+
+# one contract: trigger timeline plus quote path
+node scripts/options-replay.mjs --date=2026-12-17 --code=a2703C5400 --step=30
+```
+
+The output shows trigger time and text, bid/ask, last price, option move, IV, Gamma contribution and
+candidate/watch state. For raw trigger events alone, filter `options/events.jsonl` with
+`jq 'select(.type=="option")'` and a timestamp range.
 
 ### Same-signal sizing comparison (500k, with portfolio caps)
 
@@ -206,13 +265,16 @@ npm run check                     # syntax
 npm run selftest                  # 30 strategy + 48 alert + 9 mark-to-market tests
 npm run selftest:trend            # strategy logic
 npm run selftest:trend:monitor    # alert logic (incl. runtime end-to-end)
+npm run selftest:options          # chain parsing, Black-76/IV, near-expiry Gamma and liquidity gates
 ```
 
 ## Entry and config
 
-The left-sidebar **Trend Radar** icon opens the main page with two tabs:
+The left-sidebar **Trend Radar** icon opens the main page with three tabs:
 
 - **Signals**: status, positions (lots/actual risk/margin), 0-lot signals, next-day tasks, close confirmation, recent alerts;
+- **Options**: 15-product nearest-expiry 6-contract scan, candidate/watch status, quote quality, IV/Gamma and Gamma contribution;
+- **Config**: equity, sizing profile (C1/C3), signal sources, watch/exclude lists and the options-anomaly switch (off by default).
 - **Config**: account equity, sizing profile (C1/C3), signal sources, included/excluded varieties.
 
 There is no standalone settings page, enable switch or quiet hours any more; removing the plugin stops it.
@@ -251,7 +313,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 24.22.3+ / 26.13.1+ and **DSH 0.3.0-rc.2** (a build that provides the `webServer` service).
+Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service).
 
 1. Link or copy this package into the profile's `node_modules`:
 

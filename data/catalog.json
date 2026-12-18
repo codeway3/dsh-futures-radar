@@ -128,6 +128,15 @@
     "liquid": true
   },
   {
+    "code": "CM0",
+    "name": "瓦楞原纸连续",
+    "label": "瓦楞原纸",
+    "exchange": "shfe",
+    "exchangeLabel": "上期所",
+    "liquid": true,
+    "aliases": ["瓦楞纸"]
+  },
+  {
     "code": "FU0",
     "name": "燃料油连续",
     "label": "燃料油",

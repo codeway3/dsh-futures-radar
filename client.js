@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
       strategies: 'breakout,rebound',
       watch: '',
       exclude: '',
+      optionsEnabled: false,
     }
 
     /* ───────────── 配置 ───────────── */
@@ -358,6 +359,72 @@ window.__ModuleLoader__.load({
     }
     const radarStop = () => radarLoop.stop()
 
+    const EMPTY_OPTIONS = {
+      at: 0,
+      open: false,
+      status: 'idle',
+      scope: {},
+      scopes: [],
+      rows: [],
+      alerts: [],
+      watch: [],
+      candidates: [],
+      recent: [],
+      snapshot: null,
+      restored: false,
+      error: '',
+      lastSuccessAt: 0,
+    }
+
+    const options = {
+      state: EMPTY_OPTIONS,
+      err: null,
+      subs: new Set(),
+      wanted: new Set(),
+    }
+
+    const optionsQs = () => 'op=options'
+
+    const optionsLoop = createRadarLoop({
+      qsOf: optionsQs,
+      fetchJson: async (qs, signal) => {
+        const res = await fetch(`${API}?${qs}`, { cache: 'no-store', signal })
+        return res.json()
+      },
+      intervalOpen: 5000,
+      intervalClosed: 30000,
+      onResult: (json) => {
+        options.state = {
+          at: json.at,
+          open: !!json.open,
+          status: json.status || 'idle',
+          scope: json.scope || {},
+          scopes: Array.isArray(json.scopes) ? json.scopes : [],
+          rows: Array.isArray(json.rows) ? json.rows : [],
+          alerts: Array.isArray(json.alerts) ? json.alerts : [],
+          watch: Array.isArray(json.watch) ? json.watch : [],
+          candidates: Array.isArray(json.candidates) ? json.candidates : [],
+          recent: Array.isArray(json.recent) ? json.recent : [],
+          snapshot: json.snapshot || null,
+          restored: !!json.restored,
+          error: json.error || '',
+          lastSuccessAt: Number(json.lastSuccessAt) || 0,
+        }
+        options.err = null
+        options.subs.forEach((fn) => fn())
+      },
+      onError: (msg) => {
+        options.err = msg
+        options.subs.forEach((fn) => fn())
+      },
+    })
+
+    const optionsStart = (cfg) => {
+      optionsLoop.start(cfg)
+      options.subs.forEach((fn) => fn())
+    }
+    const optionsStop = () => optionsLoop.stop()
+
     /** 记录"这条确实被弹出来了"，供历史面板区分已下发/已展示 */
     function markShown(alert) {
       if (alert) radar.shown.add(alertKey(alert))
@@ -401,12 +468,44 @@ window.__ModuleLoader__.load({
       return { state: radar.state, err: radar.err, shown: radar.shown, refresh: () => radarLoop.refresh() }
     }
 
+    /**
+     * 期权异动轮询：和趋势雷达一样由客户端驱动，默认关闭。
+     * 与趋势状态机完全分开，避免期权异常影响原有信号。
+     */
+    function useOptionsScan(cfg, active) {
+      const [, force] = useReducer((x) => x + 1, 0)
+      const token = useRef(null)
+      if (!token.current) token.current = Symbol('options-sub')
+      const dep = String(!!active)
+
+      useEffect(() => {
+        options.subs.add(force)
+        return () => {
+          options.subs.delete(force)
+          options.wanted.delete(token.current)
+          if (!options.wanted.size) optionsStop()
+        }
+      }, [])
+
+      useEffect(() => {
+        if (!active) {
+          options.wanted.delete(token.current)
+          if (!options.wanted.size) optionsStop()
+          return
+        }
+        options.wanted.add(token.current)
+        optionsStart({})
+      }, [dep])
+
+      return { state: options.state, err: options.err, refresh: () => optionsLoop.refresh() }
+    }
+
     /* ───────────── 文案 ───────────── */
 
     /* @testable:text-start */
     const DIR_TEXT = { up: '拉升', down: '跳水', flat: '放量' }
     const DIR_ARROW = { up: '↑', down: '↓', flat: '·' }
-    const KIND_TEXT = { trigger: '触发', confirm: '确认', stop: '止损', tp: '止盈', exit: '平仓' }
+    const KIND_TEXT = { trigger: '触发', confirm: '确认', stop: '止损', tp: '止盈', exit: '平仓', option: '期权' }
     const STATE_TEXT = { running: '运行中', warming: '预热中', stale: '数据过期', closed: '休市', idle: '待信号' }
 
     /** 「发生了什么」：趋势提醒直接读服务端给的 text；旧爆发提醒退回指标拼接 */
@@ -580,6 +679,52 @@ window.__ModuleLoader__.load({
         font-variant-numeric:tabular-nums;margin-left:auto}
       .frr-list{display:flex;flex-direction:column}
       .frr-list.scroll{max-height:320px;overflow:auto}
+      .frr-recent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}
+      .frr-recent-grid .frr-item{padding:7px 0}
+      .frr-opt-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:0 0 10px}
+      .frr-opt-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+      .frr-opt-filter{padding:4px 11px!important;border-radius:999px!important;font-size:11.5px!important;
+        background:transparent!important;color:var(--dsw-alias-label-tertiary,#868c94)!important}
+      .frr-opt-filter.is-on{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.12))!important;
+        color:var(--dsw-alias-label-primary,#e6e8eb)!important;border-color:var(--dsw-alias-border-l1,rgba(255,255,255,.26))!important}
+      .frr-opt-toolbar-note{font-size:11px;color:var(--dsw-alias-label-quaternary,#6b7280)}
+      .frr-opt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:10px}
+      .frr-opt-group{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:10px;
+        background:var(--dsw-alias-bg-l2,rgba(255,255,255,.03));overflow:hidden}
+      .frr-opt-group-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap;
+        padding:9px 11px;border-bottom:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.06))}
+      .frr-opt-group-title{display:flex;align-items:baseline;gap:6px;min-width:0}
+      .frr-opt-group-title strong{font-size:13px;color:var(--dsw-alias-label-primary,#e6e8eb);font-weight:600}
+      .frr-opt-group-code{font-size:11px;color:var(--dsw-alias-label-quaternary,#6b7280);font-variant-numeric:tabular-nums}
+      .frr-opt-group-stats{display:flex;align-items:center;justify-content:flex-end;gap:5px;flex-wrap:wrap}
+      .frr-opt-group-rows{display:flex;flex-direction:column}
+      .frr-opt-contract{display:flex;flex-direction:column;gap:5px;padding:8px 11px;
+        border-bottom:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.05))}
+      .frr-opt-contract:last-child{border-bottom:0}
+      .frr-opt-contract.is-candidate{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#e8a44c) 6%,transparent)}
+      .frr-opt-contract-head{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+      .frr-opt-contract-code{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary,#e6e8eb);
+        font-variant-numeric:tabular-nums;margin-right:2px}
+      .frr-opt-side{font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;border:1px solid transparent}
+      .frr-opt-side.is-call{color:#f05a5a;background:rgba(240,90,90,.10);border-color:rgba(240,90,90,.25)}
+      .frr-opt-side.is-put{color:#3fbf7f;background:rgba(63,191,127,.10);border-color:rgba(63,191,127,.25)}
+      .frr-opt-pill{display:inline-block;font-size:10.5px;line-height:1.5;padding:1px 7px;border-radius:999px;
+        color:var(--dsw-alias-label-tertiary,#868c94);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));white-space:nowrap}
+      .frr-opt-pill.is-candidate{color:#f0b35a;border-color:rgba(232,164,76,.4);background:rgba(232,164,76,.08)}
+      .frr-opt-pill.is-expiry{color:#e8a44c;border-color:rgba(232,164,76,.4);background:rgba(232,164,76,.08)}
+      .frr-opt-pill.is-warn{color:#e88a7a;border-color:rgba(224,82,82,.35);background:rgba(224,82,82,.06)}
+      .frr-opt-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px 9px}
+      .frr-opt-metric{display:flex;align-items:baseline;gap:4px;min-width:0;font-size:10.5px}
+      .frr-opt-metric i{font-style:normal;color:var(--dsw-alias-label-quaternary,#6b7280);flex:none}
+      .frr-opt-metric b{font-weight:500;color:var(--dsw-alias-label-secondary,#c4c8cf);font-variant-numeric:tabular-nums;
+        overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+      .frr-opt-reason{font-size:10.5px;line-height:1.5;color:var(--dsw-alias-label-quaternary,#6b7280);
+        display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+      @media (max-width:720px){
+        .frr-opt-grid{grid-template-columns:1fr}
+        .frr-recent-grid{grid-template-columns:1fr}
+        .frr-opt-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+      }
       .frr-item{padding:9px 0;border-bottom:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.055))}
       .frr-item:first-child{padding-top:2px}
       .frr-item:last-child{border-bottom:0;padding-bottom:2px}
@@ -594,6 +739,8 @@ window.__ModuleLoader__.load({
       .frr-down{color:#3fbf7f}
       .frr-tag{display:inline-block;font-size:11px;line-height:1.5;padding:1px 8px;border-radius:999px;
         color:var(--dsw-alias-label-tertiary,#868c94);border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14))}
+      .frr-tag-expiry{color:#e8a44c;border-color:color-mix(in srgb,#e8a44c 45%, transparent);
+        background:color-mix(in srgb,#e8a44c 9%, transparent)}
       .frr-field{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
       .frr-field:last-child{margin-bottom:0}
       .frr-field-label{width:76px;flex:none;color:var(--dsw-alias-label-tertiary,#868c94);font-size:12.5px}
@@ -756,8 +903,9 @@ window.__ModuleLoader__.load({
         h('i', { className: 'frr-dot' }),
         h('span', { className: 'frr-name' }, a.kind ? (KIND_TEXT[a.kind] || a.kind) : (DIR_ARROW[a.dir] || '')),
         h('span', { className: 'frr-name' }, a.name || a.code),
+        a.nearExpiry ? h('span', { className: 'frr-tag frr-tag-expiry' }, '末日期权') : null,
         Number.isFinite(movePct) ? h('span', null, pctText(movePct)) : null,
-        h('span', { className: 'frr-why' }, whatHappened(a)),
+        h('span', { className: 'frr-why', title: whatHappened(a) }, whatHappened(a)),
         a.sectorActive >= 2 && a.sector
           ? h('span', { className: 'frr-tag' }, a.sector + '×' + a.sectorActive)
           : null,
@@ -781,6 +929,7 @@ window.__ModuleLoader__.load({
     function RadarDock() {
       const cfg = useCfg()
       const { state, err } = useRadarScan(cfg, true)
+      const { state: optionsState, err: optionsErr } = useOptionsScan(cfg, !!cfg.optionsEnabled)
       const [toast, dispatch] = useReducer(toastReducer, { queue: [], current: null, seen: [] })
       const [ui, dispatchUi] = useReducer(detailReducer, DETAIL_INIT)
       const detail = ui.detail
@@ -791,6 +940,11 @@ window.__ModuleLoader__.load({
         if (!state.alerts || !state.alerts.length) return
         dispatch({ type: 'push', items: state.alerts })
       }, [state.at])
+
+      useEffect(() => {
+        if (!optionsState.alerts || !optionsState.alerts.length) return
+        dispatch({ type: 'push', items: optionsState.alerts })
+      }, [optionsState.at])
 
       // 「已弹出」必须在它真正成为当前展示项时才登记。
       // 写在入队处会提前标脏：前一条还开着详情时，后一条会被误标成"已弹出"。
@@ -828,7 +982,8 @@ window.__ModuleLoader__.load({
       const closeDetail = () => dispatchUi({ type: 'close' })
 
       // 只在有信号（toast）或错误时显示，不再常驻右下角
-      if (!toast.current && !err) return null
+      const dockErr = err || optionsErr
+      if (!toast.current && !dockErr) return null
 
       return h(
         React.Fragment,
@@ -853,12 +1008,12 @@ window.__ModuleLoader__.load({
                 }),
               )
             : null,
-          err
+          dockErr
             ? h(
                 'div',
                 { className: 'frr-pill' },
                 h('i', { className: 'frr-dot' }),
-                h('span', { className: 'frr-name' }, '雷达：' + err),
+                h('span', { className: 'frr-name' }, '雷达：' + dockErr),
               )
             : null,
         ),
@@ -888,15 +1043,221 @@ window.__ModuleLoader__.load({
       )
     const Empty = ({ children }) => h('div', { className: 'frr-empty' }, children)
 
-    function RadarPage() {
+    function OptionsPanel({ state, err, enabled, onEnable, refresh }) {
+      const scopes = Array.isArray(state.scopes) ? state.scopes : []
+      const rows = state.rows || []
+      const recent = Array.isArray(state.recent) ? state.recent : []
+      const empty = (v) => v === null || v === undefined || v === ''
+      const fmt = (v, digits = 2) => (!empty(v) && Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : '—')
+      const pct = (v) => (!empty(v) && Number.isFinite(Number(v)) ? (Number(v) * 100 >= 0 ? '+' : '') + (Number(v) * 100).toFixed(1) + '%' : '—')
+      const dataError = err || state.error
+      const statusText = { running: '运行中', idle: '待信号', error: '数据异常', partial: '部分异常', closed: '休市' }
+      const badges = [
+        { label: '品种', value: scopes.length },
+        { label: '候选', value: (state.candidates || []).length, warn: false },
+        { label: '观察', value: (state.watch || []).length, warn: false },
+        { label: '状态', value: statusText[state.status] || state.status || '—' },
+      ]
+      const [filter, setFilter] = useState('all')
+      const visibleRows = filter === 'all'
+        ? rows
+        : rows.filter((r) => r.status === filter)
+      const groupList = []
+      const groupMap = new Map()
+      for (const r of visibleRows) {
+        const key = r.product || r.underlying?.code || r.underlyingName || r.code
+        let group = groupMap.get(key)
+        if (!group) {
+          group = {
+            key,
+            name: r.underlyingName || r.product || key,
+            underlying: r.underlying,
+            expiry: r.expiry,
+            dte: r.dte,
+            rows: [],
+          }
+          groupMap.set(key, group)
+          groupList.push(group)
+        }
+        group.rows.push(r)
+      }
+      groupList.sort((a, b) => {
+        const ac = a.rows.filter((r) => r.status === 'candidate').length
+        const bc = b.rows.filter((r) => r.status === 'candidate').length
+        return bc - ac
+      })
+      const filters = [
+        { key: 'all', label: '全部', count: rows.length },
+        { key: 'candidate', label: '候选', count: rows.filter((r) => r.status === 'candidate').length },
+        { key: 'watch', label: '观察', count: rows.filter((r) => r.status === 'watch').length },
+      ]
+      return h(
+        'div',
+        null,
+        h(
+          'div',
+          { className: 'frr-badges' },
+          badges.map((b, i) =>
+            h('span', { key: i, className: 'frr-badge' + (b.warn ? ' warn' : '') },
+              h('span', null, b.label), h('b', null, String(b.value))),
+          ),
+        ),
+        !enabled
+          ? h(
+              'div',
+              { className: 'frr-empty' },
+              h('p', null, '期权异动未启用。启用后扫描活跃品种最近期权，每品种 6 个合约，默认关闭，不影响趋势信号。'),
+              h('button', { className: 'frr-primary', onClick: onEnable }, '启用期权异动'),
+            )
+          : null,
+        enabled && dataError ? h('div', { className: 'frr-err' }, '期权数据错误：' + dataError) : null,
+        enabled && state.restored
+          ? h('div', { className: 'frr-note' }, `已恢复上次保存的盘中快照（${timeText(state.at)}）；开盘后会继续刷新。`)
+          : null,
+        enabled
+          ? h(
+              Section,
+              { title: '期权链', count: rows.length },
+              h(
+                'div',
+                { className: 'frr-opt-toolbar' },
+                h(
+                  'div',
+                  { className: 'frr-opt-filters' },
+                  filters.map((f) =>
+                    h(
+                      'button',
+                      {
+                        key: f.key,
+                        className: 'frr-opt-filter' + (filter === f.key ? ' is-on' : ''),
+                        onClick: () => setFilter(f.key),
+                      },
+                      `${f.label} ${f.count}`,
+                    ),
+                  ),
+                ),
+                h('span', { className: 'frr-opt-toolbar-note' }, '按候选优先排列 · 每品种 6 个合约'),
+              ),
+              visibleRows.length
+                ? h(
+                    'div',
+                    { className: 'frr-opt-grid' },
+                    groupList.map((g) =>
+                      h(
+                        'div',
+                        { key: g.key, className: 'frr-opt-group' },
+                        h(
+                          'div',
+                          { className: 'frr-opt-group-head' },
+                          h(
+                            'div',
+                            { className: 'frr-opt-group-title' },
+                            h('strong', null, g.name),
+                            h('span', { className: 'frr-opt-group-code' }, g.underlying?.code || g.key),
+                          ),
+                          h(
+                            'div',
+                            { className: 'frr-opt-group-stats' },
+                            g.rows.some((r) => r.status === 'candidate')
+                              ? h('span', { className: 'frr-opt-pill is-candidate' },
+                                `候选 ${g.rows.filter((r) => r.status === 'candidate').length}`)
+                              : null,
+                            h('span', { className: 'frr-opt-pill' }, `到期 ${g.expiry || '—'} · ${g.dte ?? '—'} 天`),
+                            h('span', { className: 'frr-opt-pill' },
+                              `标的 ${fmt(g.underlying?.last)} ${pct(g.underlying?.changePct)}`),
+                          ),
+                        ),
+                        h(
+                          'div',
+                          { className: 'frr-opt-group-rows' },
+                          g.rows.map((r) => {
+                            const reasonText = r.status === 'candidate'
+                              ? (r.triggerText || r.reason || '')
+                              : (r.blockers && r.blockers.length ? r.blockers.join('；') : (r.reason || '等待条件'))
+                            return h(
+                              'div',
+                              {
+                                key: r.code,
+                                className: 'frr-opt-contract' + (r.status === 'candidate' ? ' is-candidate' : ''),
+                              },
+                              h(
+                                'div',
+                                { className: 'frr-opt-contract-head' },
+                                h('span', { className: 'frr-opt-contract-code' }, r.display || r.code),
+                                h('span', { className: 'frr-opt-side ' + (r.side === 'P' ? 'is-put' : 'is-call') },
+                                  r.side === 'P' ? '看跌' : '看涨'),
+                                h('span', { className: 'frr-opt-pill ' + (r.status === 'candidate' ? 'is-candidate' : '') },
+                                  r.status === 'candidate' ? '候选' : '观察'),
+                                h('span', { className: 'frr-opt-pill' }, r.selection === 'oi' ? '持仓量档' : '近档'),
+                                r.nearExpiry ? h('span', { className: 'frr-opt-pill is-expiry' }, '末日期权') : null,
+                                r.quality !== 'ok'
+                                  ? h('span', { className: 'frr-opt-pill is-warn' }, r.qualityText || r.quality)
+                                  : null,
+                              ),
+                              h(
+                                'div',
+                                { className: 'frr-opt-metrics' },
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, '最新'), h('b', null, fmt(r.last))),
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, '涨幅'), h('b', null, pct(r.changePct / 100))),
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, '买 / 卖'), h('b', null, `${fmt(r.bid)} / ${fmt(r.ask)}`)),
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, 'OI'), h('b', null, fmt(r.openInterest, 0))),
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, 'IV'), h('b', null, pct(r.iv))),
+                                h('span', { className: 'frr-opt-metric' }, h('i', null, 'Γ 贡献'), h('b', null, pct(r.gammaContribution))),
+                              ),
+                              h('div', { className: 'frr-opt-reason', title: reasonText }, reasonText),
+                            )
+                          }),
+                        ),
+                      ),
+                    ),
+                  )
+                : h(Empty, null, rows.length ? '当前筛选下没有合约' : '等待期权链数据…'),
+            )
+          : null,
+        enabled
+          ? h(
+              Section,
+              { title: '最近触发', count: recent.length },
+              recent.length
+                ? h(
+                    'div',
+                    { className: 'frr-list frr-recent-grid' },
+                    recent.slice().reverse().map((a, i) =>
+                      h(Item, {
+                        key: (a.code || '') + '|' + (a.at || '') + '|' + i,
+                        name: `${KIND_TEXT[a.kind] || '期权'} · ${a.name || a.code || ''}`,
+                        dir: a.dir === 'up' ? 1 : a.dir === 'down' ? -1 : 0,
+                        tag: h('span', { className: 'frr-tag' }, timeText(a.at)),
+                        meta: a.text || '',
+                      }),
+                    ),
+                  )
+                : h(Empty, null, '暂无触发；上方列出当前最接近触发的合约及未触发原因'),
+            )
+          : null,
+        enabled
+          ? h('p', { className: 'frr-note' },
+              state.snapshot
+                ? `快照记录：最近写入 ${timeText(state.snapshot.at)}（${state.snapshot.rows} 个合约）；交易时段每 5 秒一次，依赖本页面保持运行。`
+                : '快照记录：交易时段每 5 秒一次，依赖本页面保持运行，等待首次写入。',
+            )
+          : null,
+        h('p', { className: 'frr-note' }, '新浪商品期权链不提供成交量；这里只做异动发现，不构成交易建议。'),
+        enabled ? h('button', { className: 'frr-tab', onClick: refresh }, '刷新') : null,
+      )
+    }
+
+    function RadarPage(props) {
       const cfg = useCfg()
-      const [tab, setTab] = useState('signals')
+      const [tab, setTab] = useState(props?.initialTab === 'options' ? 'options' : 'signals')
       const { state, err, shown, refresh } = useRadarScan(cfg, true)
+      const { state: optionsState, err: optionsErr, refresh: refreshOptions } = useOptionsScan(cfg, !!cfg.optionsEnabled)
       const [watchDraft, setWatchDraft] = useState(cfg.watch || '')
       const [excludeDraft, setExcludeDraft] = useState(cfg.exclude || '')
       const [equityDraft, setEquityDraft] = useState(cfg.equity ? String(cfg.equity) : '')
       const [profileDraft, setProfileDraft] = useState(cfg.profile || 'C1')
       const [strategyDraft, setStrategyDraft] = useState(cfg.strategies || 'breakout,rebound')
+      const [optionsEnabledDraft, setOptionsEnabledDraft] = useState(!!cfg.optionsEnabled)
       const [manualDrafts, setManualDrafts] = useState({})
       const [manualMsg, setManualMsg] = useState('')
       const [skippedLocal, setSkippedLocal] = useState([])
@@ -909,20 +1270,23 @@ window.__ModuleLoader__.load({
         setStrategyDraft(cfg.strategies || 'breakout,rebound')
         setWatchDraft(cfg.watch || '')
         setExcludeDraft(cfg.exclude || '')
-      }, [cfg.equity, cfg.profile, cfg.strategies, cfg.watch, cfg.exclude])
+        setOptionsEnabledDraft(!!cfg.optionsEnabled)
+      }, [cfg.equity, cfg.profile, cfg.strategies, cfg.watch, cfg.exclude, cfg.optionsEnabled])
 
       const normalized = (v) => String(v ?? '').trim()
       const cfgDirty = Number(equityDraft) !== Number(cfg.equity || 0) ||
         profileDraft !== (cfg.profile || 'C1') ||
         strategyDraft !== (cfg.strategies || 'breakout,rebound') ||
         normalized(watchDraft) !== normalized(cfg.watch) ||
-        normalized(excludeDraft) !== normalized(cfg.exclude)
+        normalized(excludeDraft) !== normalized(cfg.exclude) ||
+        !!optionsEnabledDraft !== !!cfg.optionsEnabled
       const saveCfg = () => writeCfg({
         equity: Number(equityDraft) || 0,
         profile: profileDraft,
         strategies: strategyDraft || 'breakout',
         watch: normalized(watchDraft),
         exclude: normalized(excludeDraft),
+        optionsEnabled: !!optionsEnabledDraft,
       })
       const resetCfgDrafts = () => {
         setEquityDraft(cfg.equity ? String(cfg.equity) : '')
@@ -930,6 +1294,7 @@ window.__ModuleLoader__.load({
         setStrategyDraft(cfg.strategies || 'breakout,rebound')
         setWatchDraft(cfg.watch || '')
         setExcludeDraft(cfg.exclude || '')
+        setOptionsEnabledDraft(!!cfg.optionsEnabled)
       }
 
       // 品种目录只拉一次：用来支持"按名称找代码"（输中文也能搜到）
@@ -954,7 +1319,7 @@ window.__ModuleLoader__.load({
         const q = (parts.length ? parts[parts.length - 1] : raw).toUpperCase()
         return varieties
           .filter((v) => {
-            const name = String(v.name || '') + String(v.label || '')
+            const name = String(v.name || '') + String(v.label || '') + (Array.isArray(v.aliases) ? v.aliases.join('') : '')
             return v.code.toUpperCase().includes(q) || name.toUpperCase().includes(q)
           })
           .slice(0, 6)
@@ -1167,6 +1532,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'frr-tabs' },
             h('button', { className: 'frr-tab' + (tab === 'signals' ? ' is-on' : ''), onClick: () => setTab('signals') }, '信号'),
+            h('button', { className: 'frr-tab' + (tab === 'options' ? ' is-on' : ''), onClick: () => setTab('options') }, '期权'),
             h('button', { className: 'frr-tab' + (tab === 'config' ? ' is-on' : ''), onClick: () => setTab('config') }, '配置'),
           ),
         ),
@@ -1431,7 +1797,15 @@ window.__ModuleLoader__.load({
                 ),
               ),
             )
-          : h(
+          : tab === 'options'
+            ? h(OptionsPanel, {
+                state: optionsState,
+                err: optionsErr,
+                enabled: !!cfg.optionsEnabled,
+                onEnable: () => writeCfg({ optionsEnabled: true }),
+                refresh: refreshOptions,
+              })
+            : h(
               'div',
               { className: 'frr-grid' },
               h(
@@ -1551,6 +1925,20 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('p', { className: 'frr-note' }, '输入中文名可搜索合约代码，点候选标签即可填入；留空表示使用默认品种池。'),
+                h(
+                  'div',
+                  { className: 'frr-field' },
+                  h('span', { className: 'frr-field-label' }, '期权异动'),
+                  h(
+                    'div',
+                    { className: 'frr-field-ctrl' },
+                    h('button', {
+                      className: 'frr-tab' + (optionsEnabledDraft ? ' is-on' : ''),
+                      onClick: () => setOptionsEnabledDraft((value) => !value),
+                    }, optionsEnabledDraft ? '已启用' : '未启用'),
+                    h('span', { className: 'frr-hint' }, '默认关闭；启用后轮询豆一 a2701 期权链（新浪，延迟数据）'),
+                  ),
+                ),
                 h('div', { className: 'frr-savebar' },
                   h('button', { className: 'frr-primary', disabled: !cfgDirty, onClick: saveCfg }, '保存配置'),
                   h('button', { disabled: !cfgDirty, onClick: resetCfgDrafts }, '放弃修改'),

@@ -83,7 +83,7 @@ const CN_HOLIDAYS = new Set([
   '2027-04-05', '2027-05-03', '2027-05-04', '2027-05-05', '2027-06-09', '2027-09-15',
   '2027-10-01', '2027-10-04', '2027-10-05', '2027-10-06', '2027-10-07',
 ])
-const isTradingDay = (d) => d.getDay() !== 0 && d.getDay() !== 6 && !CN_HOLIDAYS.has(ymdOf(d))
+export const isTradingDay = (d) => d.getDay() !== 0 && d.getDay() !== 6 && !CN_HOLIDAYS.has(ymdOf(d))
 
 /** 节假日表覆盖范围；超出后只按周末降级，并由 calendarStatus 明确告警。 */
 export const CALENDAR_COVERAGE = Object.freeze({ from: '2026-01-01', to: '2027-12-31' })
@@ -213,6 +213,11 @@ async function fetchSinaDaily(varUpper, { begin, end, since } = {}) {
 }
 
 async function fetchWeighted(varLower, { begin, end } = {}) {
+  // 东财的 159.cmfi 是「化工板块」指数，不是瓦楞原纸加权指数；新品种暂无可用加权日线，
+  // 必须等待专门数据源，绝不能把化工板块价格当成 CM 的历史做趋势回放。
+  if (String(varLower).toLowerCase() === 'cm') {
+    throw new Error('东财暂无瓦楞原纸加权指数（159.cmfi 实为化工板块），等待加权历史')
+  }
   // 单源模式：东财加权失败时只保留缓存，不再把新浪主连追加到加权历史。
   if (Date.now() < eastmoneyCooldownUntil) throw new Error('东财日线冷却中，保持缓存')
   let upstreamError = null

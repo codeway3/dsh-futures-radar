@@ -11,7 +11,7 @@ export const SECTOR_MAP = {
   有色: ['CU', 'AL', 'ZN', 'PB', 'NI', 'SN', 'SS', 'BC', 'AO', 'AD'],
   黑色: ['RB', 'HC', 'I', 'J', 'JM', 'SF', 'SM'],
   能化: [
-    'SC', 'FU', 'BU', 'RU', 'NR', 'BR', 'SP', 'LU', 'PX', 'PR', 'EB', 'PP', 'L', 'PG', 'V',
+    'SC', 'FU', 'BU', 'RU', 'NR', 'BR', 'SP', 'CM', 'LU', 'PX', 'PR', 'EB', 'PP', 'L', 'PG', 'V',
     'MA', 'TA', 'EG', 'UR', 'SA', 'FG', 'BZ', 'PT', 'PL',
   ],
   农产品: [

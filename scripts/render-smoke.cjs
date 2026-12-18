@@ -116,6 +116,8 @@ console.error = (...a) => {
   warnings.push(a.join(' ').slice(0, 200))
 }
 let ok = 0
+// 冒烟时打开期权开关，额外验证期权页签启用态；SSR 不触发 effect，不会发请求。
+store['dsh-futures-radar.config.v1'] = JSON.stringify({ optionsEnabled: true })
 for (const r of registered) {
   try {
     const html = ReactDOMServer.renderToString(React.createElement(r.component, {}))
@@ -129,6 +131,17 @@ for (const r of registered) {
     console.log('  5) 渲染 ' + r.id + ' ✗ ' + e.message)
   }
 }
+const mainSlot = registered.find((r) => r.slot === 'main')
+if (mainSlot) {
+  try {
+    const html = ReactDOMServer.renderToString(React.createElement(mainSlot.component, { initialTab: 'options' }))
+    if (!html.includes('期权链') || !html.includes('候选')) throw new Error('期权页缺少启用态内容')
+    console.log('  5b) 渲染主页面期权页 ✓ 产出 ' + html.length + ' 字符')
+  } catch (e) {
+    console.log('  5b) 渲染主页面期权页 ✗ ' + e.message)
+    ok = -1
+  }
+}
 console.error = origErr
 if (warnings.length) console.log('  6) 渲染警告 ' + warnings.length + ' 条: ' + warnings.slice(0, 3).join(' // '))
-console.log('  结果: 渲染 ' + ok + '/' + registered.length + ' 个组件通过')
+console.log('  结果: 渲染 ' + (ok < 0 ? '失败' : ok + '/' + registered.length + ' 个组件通过'))
