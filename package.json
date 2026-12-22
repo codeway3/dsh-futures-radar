@@ -81,7 +81,7 @@
     "smoke": "node scripts/render-smoke.cjs"
   },
   "dependencies": {
-    "dsh-futures-data": "file:../dsh-futures-data"
+    "dsh-futures-data": "github:codeway3/dsh-futures-data#v0.1.0"
   },
   "devDependencies": {
     "react": "^19.3.1",

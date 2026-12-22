@@ -278,7 +278,7 @@ npm run selftest:options          # 期权链解析、Black-76/IV、临期 Gamma
 
 ## 安装
 
-需要 Node.js 24.22.3+ / 26.13.1+，以及 **DSH `^0.3.0-rc.2`**（0.3.x；带 `webServer` 服务）。本插件还通过 `inject: ['webServer', 'futuresData']` 使用共享底座 **`dsh-futures-data`** 的快照、加权日线、期权与日历数据；当前 `package.json` 以 `file:../dsh-futures-data` 关联多仓工作区，独立安装/发布时需要同时安装可解析的底座包。
+需要 Node.js 24.22.3+ / 26.13.1+，以及 **DSH `^0.3.0-rc.2`**（0.3.x；带 `webServer` 服务）。本插件还通过 `inject: ['webServer', 'futuresData']` 使用共享底座 **`dsh-futures-data`** 的快照、加权日线、期权与日历数据；`package.json` 固定使用已上传的 GitHub 标签 `codeway3/dsh-futures-data#v0.1.0`，独立安装/发布时需要同时安装可解析的底座包。
 
 1. 把本包链接或复制到 profile 的 `node_modules`：
 
