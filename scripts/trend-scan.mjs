@@ -20,13 +20,16 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sectorOf } from '../sectors.js'
 import { defaultStartPath, defaultTrendCachePath } from '../trend-runtime.js'
-import { fetchEastmoneyKline } from '../eastmoney.js'
+import { createClient } from 'dsh-futures-data/standalone'
 import {
   TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES,
   computeSeries, planVariety, replaySeries, buildPlan, applyPortfolio, stopLevel, breakoutSignal, reboundSignal, liquidityOk, positionWeight, positionLots, admitExposure,
 } from '../trend.js'
 
 let CFG = { ...TREND_DEFAULTS, ...SIZING_PROFILES.C1 }
+const futuresDataClient = createClient({
+  config: { limits: { eastmoneyConcurrency: 6, eastmoneyMinIntervalMs: 0 } },
+})
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CONCURRENCY = 6
@@ -56,7 +59,24 @@ function ymd(date) {
 }
 
 async function fetchWeighted(varLower, { begin, end }) {
-  return fetchEastmoneyKline(varLower, { begin, end, timeoutMs: 15000 })
+  const ymdToDate = (v) => String(v).replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
+  const { data } = await futuresDataClient.getDailyBars({
+    code: `${String(varLower).toUpperCase()}0`,
+    series: 'weighted',
+    from: ymdToDate(begin),
+    to: ymdToDate(end),
+  })
+  return {
+    name: `${String(varLower).toUpperCase()}加权`,
+    bars: data.map((bar) => ({
+      date: bar.date,
+      o: bar.open,
+      c: bar.close,
+      h: bar.high,
+      l: bar.low,
+      v: bar.volume ?? 0,
+    })),
+  }
 }
 
 async function mapLimit(items, limit, fn) {
@@ -277,5 +297,7 @@ async function main() {
 
 main().catch((err) => {
   console.error('趋势扫描失败：', err?.message || err)
-  process.exit(1)
+  process.exitCode = 1
+}).finally(async () => {
+  await futuresDataClient.dispose()
 })

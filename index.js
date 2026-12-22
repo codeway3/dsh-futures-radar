@@ -13,24 +13,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { sectorOf } from './sectors.js'
-import { decodeGb18030, parseSnapshotText } from './snapshot.js'
 import { openJournal, defaultJournalPath } from './journal.js'
 import { createTrendRuntime } from './trend-runtime.js'
 import { createOptionsRuntime, isLikelyOpen, loadRecent } from './options-runtime.js'
-import {
-  fetchOptionChain,
-  fetchNearestOptionUnderlying,
-} from './options-sources.js'
 import { optionExpiryDate, shanghaiDate } from './options-model.js'
 import { readLatestSnapshot, recordOptionSnapshot, snapshotDir } from './options-snapshots.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROUTE = '/futures-radar/api'
-const SINA_REFERER = 'https://finance.sina.com.cn/'
-const SINA_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36'
 const SNAPSHOT_TTL_MS = 2000
-const BATCH = 45
 const MAX_CODES = 120
 const CODE_RE = /^[A-Z]{1,3}(0|\d{3,4})$/
 
@@ -42,7 +33,7 @@ const VERSION = (() => {
   }
 })()
 
-export const inject = ['webServer']
+export const inject = ['webServer', 'futuresData']
 
 export function apply(ctx) {
   let catalog = []
@@ -217,53 +208,23 @@ export function apply(ctx) {
     }
   }
 
-  const upstream = async (url) => {
-    const res = await fetch(url, {
-      headers: { Referer: SINA_REFERER, 'User-Agent': SINA_UA },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
-    })
-    if (!res.ok) throw new Error(`上游 ${res.status}`)
-    return Buffer.from(await res.arrayBuffer())
-  }
-
-  const fetchJson = async (url, options = {}) => {
-    const res = await fetch(url, {
-      headers: {
-        Referer: options.referer || SINA_REFERER,
-        'User-Agent': SINA_UA,
-      },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
-    })
-    if (!res.ok) throw new Error(`上游 ${res.status}`)
-    return await res.json()
-  }
-
-  const fetchText = async (url) => {
-    const res = await fetch(url, {
-      headers: { Referer: SINA_REFERER, 'User-Agent': SINA_UA },
-      signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
-    })
-    if (!res.ok) throw new Error(`上游 ${res.status}`)
-    return decodeGb18030(Buffer.from(await res.arrayBuffer()))
-  }
-
-  /** 新浪快照：解析交给 snapshot.js */
+  /** 快照统一由底座读取（GB18030、商品/CFFEX 字段布局和缓存均在底座）。 */
   const fetchSnapshots = async (codes) => {
     const key = codes.join(',')
     const hit = snapCache.get(key)
     if (hit && Date.now() - hit.at < SNAPSHOT_TTL_MS) return hit.rows
-
-    const batches = []
-    for (let i = 0; i < codes.length; i += BATCH) batches.push(codes.slice(i, i + BATCH))
-    const rows = []
-    await Promise.all(
-      batches.map(async (batch) => {
-        const url = `https://hq.sinajs.cn/list=${batch.map((c) => `nf_${c}`).join(',')}`
-        const text = decodeGb18030(await upstream(url))
-        const receivedAt = Date.now()
-        rows.push(...parseSnapshotText(text, receivedAt))
-      }),
-    )
+    const { data } = await ctx.futuresData.getQuotes(codes)
+    const rows = data.map((row) => ({
+      code: row.code,
+      name: row.name,
+      last: row.last ?? 0,
+      prevSettle: row.prevSettle ?? 0,
+      hold: row.openInterest ?? 0,
+      volume: row.volume ?? 0,
+      quoteAt: row.quoteAt,
+      receivedAt: row.receivedAt,
+      stale: row.stale,
+    }))
     snapCache.set(key, { at: Date.now(), rows })
     return rows
   }
@@ -271,11 +232,8 @@ export function apply(ctx) {
   const resolveOptionsMeta = async (cfg) => {
     const cached = optionsMetaCache.get(cfg.product)
     if (cached && cached.expiry && cached.expiry >= shanghaiDate()) return cached
-    const underlying = await fetchNearestOptionUnderlying({
-      sinaProduct: cfg.sinaProduct,
-      exchange: cfg.exchange,
-      fetchText,
-    })
+    const optionMeta = await ctx.futuresData.getOptionMeta({ product: cfg.product, exchange: cfg.exchange })
+    const underlying = optionMeta.data.underlying
     const expiryRule = cfg.expiryRule || (
       cfg.exchange === 'dce' ? 'dce-regular'
         : cfg.exchange === 'czce' ? 'czce-standard'
@@ -300,12 +258,14 @@ export function apply(ctx) {
     if (runtime) return runtime
     runtime = createOptionsRuntime({
       meta,
-      fetchChain: () => fetchOptionChain({
-        product: meta.sinaProduct,
-        exchange: meta.exchange,
-        underlying: meta.underlying,
-        fetchJson,
-      }),
+      fetchChain: async () => {
+        const result = await ctx.futuresData.getOptionChain({
+          product: meta.sinaProduct,
+          exchange: meta.exchange,
+          underlying: meta.underlying,
+        })
+        return result.data
+      },
       fetchUnderlying: async () => {
         const rows = await fetchSnapshots([meta.underlyingCode])
         const row = rows.find((item) => item.code === meta.underlyingCode)
@@ -554,6 +514,23 @@ export function apply(ctx) {
             catalogByCode,
             sectorOf,
             fetchSnapshots,
+            fetchBars: async (varLower, { begin, end } = {}) => {
+              const { data } = await ctx.futuresData.getDailyBars({
+                code: `${String(varLower).toUpperCase()}0`,
+                series: 'weighted',
+                from: begin,
+                to: end,
+              })
+              return data.map((bar) => ({
+                date: bar.date,
+                o: bar.open,
+                c: bar.close,
+                h: bar.high,
+                l: bar.low,
+                v: bar.volume ?? 0,
+              }))
+            },
+            fetchMarketDaily: async () => (await ctx.futuresData.getEastmoneyMarketSnapshot()).data,
             journal,
             logger: ctx.logger,
           })

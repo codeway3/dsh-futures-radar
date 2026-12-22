@@ -18,7 +18,6 @@ import {
 import { buildMonitorLevels, evaluateOne, MONITOR_DEFAULTS } from './trend-monitor.js'
 import { fetchEastmoneyKline, fetchEastmoneyQuoteBar, fetchEastmoneyMarketDaily } from './eastmoney.js'
 
-const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36'
 // 已核对的最小变动价位；未收录品种先按 0.01 兜底，避免输出 12 位小数
 const PRICE_TICKS = { AG: 1, AU: 0.02, CU: 5, AL: 5, ZN: 5, SN: 10, LI: 20 }
 // 东财加权日线个别新品的价格单位不同：LI 返回 68.44，实际为 68,440 元/吨。
@@ -179,39 +178,6 @@ function varietyOf(code) {
   return String(code).replace(/\d+$/, '')
 }
 
-async function fetchSinaDaily(varUpper, { begin, end, since } = {}) {
-  const symbol = `${varUpper}0`
-  const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${symbol}=/InnerFuturesNewService.getDailyKLine?symbol=${symbol}`
-  const res = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
-    signal: AbortSignal.timeout?.(15000),
-  })
-  if (!res.ok) throw new Error(`新浪日线 ${res.status}`)
-  const text = await res.text()
-  const from = text.indexOf('[')
-  const to = text.lastIndexOf(']')
-  if (from < 0 || to <= from) return null
-  let rows
-  try {
-    rows = JSON.parse(text.slice(from, to + 1))
-  } catch {
-    return null
-  }
-  const bars = []
-  for (const row of rows) {
-    const date = String(row.d || '')
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
-    if (begin && date < begin) continue
-    if (end && date > end) continue
-    // 只补缓存最后一天之后的新日线，避免把主连价格覆盖到加权历史里
-    if (since && date <= since) continue
-    const bar = { date, o: Number(row.o), c: Number(row.c), h: Number(row.h), l: Number(row.l), v: Number(row.v) }
-    if (![bar.o, bar.c, bar.h, bar.l].every(Number.isFinite)) continue
-    bars.push(bar)
-  }
-  return bars
-}
-
 async function fetchWeighted(varLower, { begin, end } = {}) {
   // 东财的 159.cmfi 是「化工板块」指数，不是瓦楞原纸加权指数；新品种暂无可用加权日线，
   // 必须等待专门数据源，绝不能把化工板块价格当成 CM 的历史做趋势回放。
@@ -237,7 +203,7 @@ async function fetchWeighted(varLower, { begin, end } = {}) {
   throw new Error(`东财日线获取失败${detail}，保持缓存`)
 }
 
-export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, fetchQuoteBar: fetchQuoteBarOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
+export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapshots, fetchBars: fetchBarsOpt, fetchQuoteBar: fetchQuoteBarOpt, fetchMarketDaily: fetchMarketDailyOpt, now: nowOpt, journal, logger, cacheFile, suppressFile, startFile, manualFile } = {}) {
   const file = cacheFile || defaultTrendCachePath()
   const suppressPath = suppressFile || defaultSuppressPath()
   const startPath = startFile || defaultStartPath()
@@ -247,6 +213,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
   let bootAt = 0
   const fetchBars = fetchBarsOpt || fetchWeighted
   const fetchQuoteBar = fetchQuoteBarOpt || fetchEastmoneyQuoteBar
+  const fetchMarketDaily = fetchMarketDailyOpt || fetchEastmoneyMarketDaily
   // 自测/回放会注入 fetchBars 来模拟失败，此时不要走真实网络的报价兜底，否则会掩盖测试注入的错误。
   // 若测试显式注入 fetchQuoteBar，则允许走报价兜底，专门覆盖 reject 分支。
   const allowQuoteFallback = !fetchBarsOpt || !!fetchQuoteBarOpt
@@ -587,7 +554,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const endMinutes = end.getHours() * 60 + end.getMinutes()
       if (allowQuoteFallback && endMinutes >= 15 * 60 + 15) {
         try {
-          const snap = await fetchEastmoneyMarketDaily()
+          const snap = await fetchMarketDaily()
           if (snap?.bars?.size && snap.date === targetDay) snapshot = snap
         } catch { /* 快照失败时退回 push2his 逐品种 */ }
       }
@@ -699,7 +666,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       // 这只补当日，不伪造历史；没有历史的品种仍然进入待历史。
       if (failed > 0 && allowQuoteFallback) {
         try {
-          const snap = await fetchEastmoneyMarketDaily()
+          const snap = await fetchMarketDaily()
           const filled = new Set()
           for (const code of targets) {
             const v = varietyOf(code)

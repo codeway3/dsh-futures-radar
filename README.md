@@ -313,7 +313,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service).
+Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service). It also consumes the shared **`dsh-futures-data`** service via `inject: ['webServer', 'futuresData']` for snapshots, weighted daily bars, options and calendar data. The current `package.json` links the local workspace with `file:../dsh-futures-data`; standalone/published installs must install the base package as a resolvable dependency too.
 
 1. Link or copy this package into the profile's `node_modules`:
 

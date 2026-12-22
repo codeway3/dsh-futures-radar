@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+### Changed
+
+- 快照、加权日线、期权元数据/期权链与交易日历迁移到共享底座 `dsh-futures-data`（Host 注入 `futuresData`）；日线脚本使用底座 `standalone` 客户端。
+- 旧快照/Eastmoney/期权/日历实现改为兼容导出，运行时主路径不再直接请求上游；安装需同时提供 `dsh-futures-data`。
+
 ## 0.2.3 — 2026-12-18
 
 ### Added

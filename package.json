@@ -80,6 +80,9 @@
     "selftest:trend:monitor": "node scripts/selftest-trend-monitor.mjs",
     "smoke": "node scripts/render-smoke.cjs"
   },
+  "dependencies": {
+    "dsh-futures-data": "file:../dsh-futures-data"
+  },
   "devDependencies": {
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
