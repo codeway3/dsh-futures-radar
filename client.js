@@ -688,6 +688,15 @@ window.__ModuleLoader__.load({
       .frr-opt-filter.is-on{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.12))!important;
         color:var(--dsw-alias-label-primary,#e6e8eb)!important;border-color:var(--dsw-alias-border-l1,rgba(255,255,255,.26))!important}
       .frr-opt-toolbar-note{font-size:11px;color:var(--dsw-alias-label-quaternary,#6b7280)}
+      .frr-opt-search{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0 0 9px}
+      .frr-opt-search input{min-width:160px;flex:1 1 180px;max-width:300px;padding:5px 9px;border-radius:7px;
+        border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.14));background:var(--dsw-alias-bg-l1,rgba(255,255,255,.03));
+        color:var(--dsw-alias-label-primary,#e6e8eb);font-size:12px;outline:none}
+      .frr-opt-search input:focus{border-color:var(--dsw-alias-border-l1,rgba(255,255,255,.28))}
+      .frr-opt-toggle{padding:1px 5px!important;border:0!important;background:transparent!important;
+        color:var(--dsw-alias-label-tertiary,#868c94)!important;font-size:11px;line-height:1.4;cursor:pointer}
+      .frr-opt-group.is-collapsed .frr-opt-group-head{border-bottom:0}
+      .frr-opt-group-head{cursor:pointer}
       .frr-opt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:10px}
       .frr-opt-group{border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.12));border-radius:10px;
         background:var(--dsw-alias-bg-l2,rgba(255,255,255,.03));overflow:hidden}
@@ -1058,19 +1067,26 @@ window.__ModuleLoader__.load({
         { label: '观察', value: (state.watch || []).length, warn: false },
         { label: '状态', value: statusText[state.status] || state.status || '—' },
       ]
-      const [filter, setFilter] = useState('all')
-      const visibleRows = filter === 'all'
-        ? rows
-        : rows.filter((r) => r.status === filter)
+      // 期权品种较多时，默认先看候选；全部品种再配合交易所/搜索/折叠逐层查看。
+      const [filter, setFilter] = useState('candidate')
+      const [exchange, setExchange] = useState('all')
+      const [query, setQuery] = useState('')
+      const [expanded, setExpanded] = useState({})
+      const EXCHANGE_LABEL = { shfe: '上期所', dce: '大商所', czce: '郑商所', gfex: '广期所', ine: '能源中心' }
+      const scopeByProduct = new Map(scopes.map((s) => [s.product, s]))
+      const statusRows = filter === 'all' ? rows : rows.filter((r) => r.status === filter)
       const groupList = []
       const groupMap = new Map()
-      for (const r of visibleRows) {
+      for (const r of statusRows) {
         const key = r.product || r.underlying?.code || r.underlyingName || r.code
         let group = groupMap.get(key)
         if (!group) {
+          const scope = scopeByProduct.get(key) || {}
           group = {
             key,
             name: r.underlyingName || r.product || key,
+            displayName: scope.displayName || '',
+            exchange: scope.exchange || r.exchange || '',
             underlying: r.underlying,
             expiry: r.expiry,
             dte: r.dte,
@@ -1086,6 +1102,30 @@ window.__ModuleLoader__.load({
         const bc = b.rows.filter((r) => r.status === 'candidate').length
         return bc - ac
       })
+      const q = query.trim().toLowerCase()
+      const matchedGroups = groupList.filter((g) => {
+        if (exchange !== 'all' && g.exchange !== exchange) return false
+        if (!q) return true
+        return [g.key, g.name, g.displayName, g.exchange, g.underlying?.code]
+          .some((value) => String(value || '').toLowerCase().includes(q))
+      })
+      const matchedRows = matchedGroups.reduce((sum, g) => sum + g.rows.length, 0)
+      const exchangeOrder = ['shfe', 'ine', 'dce', 'czce', 'gfex']
+      const exchanges = exchangeOrder
+        .map((ex) => ({ key: ex, label: EXCHANGE_LABEL[ex] || ex, count: groupList.filter((g) => g.exchange === ex).length }))
+        .filter((ex) => ex.count > 0)
+      const isOpen = (g) => {
+        if (Object.prototype.hasOwnProperty.call(expanded, g.key)) return expanded[g.key]
+        return g.rows.some((r) => r.status === 'candidate')
+      }
+      const toggleGroup = (key) => setExpanded((prev) => ({ ...prev, [key]: !(Object.prototype.hasOwnProperty.call(prev, key)
+        ? prev[key]
+        : groupList.some((g) => g.key === key && g.rows.some((r) => r.status === 'candidate'))) }))
+      const setAllExpanded = (open) => {
+        const next = {}
+        for (const g of matchedGroups) next[g.key] = open
+        setExpanded(next)
+      }
       const filters = [
         { key: 'all', label: '全部', count: rows.length },
         { key: 'candidate', label: '候选', count: rows.filter((r) => r.status === 'candidate').length },
@@ -1117,6 +1157,27 @@ window.__ModuleLoader__.load({
         enabled
           ? h(
               Section,
+              { title: '最近触发', count: recent.length },
+              recent.length
+                ? h(
+                    'div',
+                    { className: 'frr-list frr-recent-grid' },
+                    recent.slice().reverse().map((a, i) =>
+                      h(Item, {
+                        key: (a.code || '') + '|' + (a.at || '') + '|' + i,
+                        name: `${KIND_TEXT[a.kind] || '期权'} · ${a.name || a.code || ''}`,
+                        dir: a.dir === 'up' ? 1 : a.dir === 'down' ? -1 : 0,
+                        tag: h('span', { className: 'frr-tag' }, timeText(a.at)),
+                        meta: a.text || '',
+                      }),
+                    ),
+                  )
+                : h(Empty, null, '暂无触发；下方期权链列出当前最接近触发的合约及未触发原因'),
+            )
+          : null,
+        enabled
+          ? h(
+              Section,
               { title: '期权链', count: rows.length },
               h(
                 'div',
@@ -1136,24 +1197,76 @@ window.__ModuleLoader__.load({
                     ),
                   ),
                 ),
-                h('span', { className: 'frr-opt-toolbar-note' }, '按候选优先排列 · 每品种 6 个合约'),
+                h('span', { className: 'frr-opt-toolbar-note' },
+                  `显示 ${matchedGroups.length}/${groupList.length} 品种 · ${matchedRows} 合约`),
               ),
-              visibleRows.length
+              exchanges.length > 1
+                ? h(
+                    'div',
+                    { className: 'frr-opt-filters', style: { marginBottom: '8px' } },
+                    [{ key: 'all', label: '全部交易所', count: groupList.length }, ...exchanges].map((ex) =>
+                      h('button', {
+                        key: ex.key,
+                        className: 'frr-opt-filter' + (exchange === ex.key ? ' is-on' : ''),
+                        onClick: () => setExchange(ex.key),
+                      }, `${ex.label} ${ex.count}`),
+                    ),
+                  )
+                : null,
+              h(
+                'div',
+                { className: 'frr-opt-search' },
+                h('input', {
+                  type: 'search',
+                  value: query,
+                  placeholder: '搜索品种 / 代码 / 标的',
+                  'aria-label': '搜索期权品种',
+                  onChange: (e) => setQuery(e.target.value),
+                }),
+                h('button', { className: 'frr-opt-toggle', onClick: () => setAllExpanded(true) }, '展开全部'),
+                h('button', { className: 'frr-opt-toggle', onClick: () => setAllExpanded(false) }, '收起全部'),
+              ),
+              matchedGroups.length
                 ? h(
                     'div',
                     { className: 'frr-opt-grid' },
-                    groupList.map((g) =>
-                      h(
+                    matchedGroups.map((g) => {
+                      const open = isOpen(g)
+                      return h(
                         'div',
-                        { key: g.key, className: 'frr-opt-group' },
+                        { key: g.key, className: 'frr-opt-group' + (open ? '' : ' is-collapsed') },
                         h(
                           'div',
-                          { className: 'frr-opt-group-head' },
+                          {
+                            className: 'frr-opt-group-head',
+                            role: 'button',
+                            tabIndex: 0,
+                            'aria-expanded': open,
+                            title: open ? '收起品种' : '展开品种',
+                            onClick: () => toggleGroup(g.key),
+                            onKeyDown: (e) => {
+                              if (e.target !== e.currentTarget) return
+                              if (e.key === 'Enter' || e.key === ' ' || e.key === 'Spacebar') {
+                                e.preventDefault()
+                                toggleGroup(g.key)
+                              }
+                            },
+                          },
                           h(
                             'div',
                             { className: 'frr-opt-group-title' },
+                            h('button', {
+                              type: 'button',
+                              className: 'frr-opt-toggle',
+                              'aria-label': open ? '收起品种' : '展开品种',
+                              onClick: (e) => {
+                                e.stopPropagation()
+                                toggleGroup(g.key)
+                              },
+                            }, open ? '▾' : '▸'),
                             h('strong', null, g.name),
                             h('span', { className: 'frr-opt-group-code' }, g.underlying?.code || g.key),
+                            g.exchange ? h('span', { className: 'frr-opt-pill' }, EXCHANGE_LABEL[g.exchange] || g.exchange) : null,
                           ),
                           h(
                             'div',
@@ -1162,12 +1275,16 @@ window.__ModuleLoader__.load({
                               ? h('span', { className: 'frr-opt-pill is-candidate' },
                                 `候选 ${g.rows.filter((r) => r.status === 'candidate').length}`)
                               : null,
+                            g.rows.some((r) => r.status === 'watch')
+                              ? h('span', { className: 'frr-opt-pill' },
+                                `观察 ${g.rows.filter((r) => r.status === 'watch').length}`)
+                              : null,
                             h('span', { className: 'frr-opt-pill' }, `到期 ${g.expiry || '—'} · ${g.dte ?? '—'} 天`),
                             h('span', { className: 'frr-opt-pill' },
                               `标的 ${fmt(g.underlying?.last)} ${pct(g.underlying?.changePct)}`),
                           ),
                         ),
-                        h(
+                        open ? h(
                           'div',
                           { className: 'frr-opt-group-rows' },
                           g.rows.map((r) => {
@@ -1207,32 +1324,11 @@ window.__ModuleLoader__.load({
                               h('div', { className: 'frr-opt-reason', title: reasonText }, reasonText),
                             )
                           }),
-                        ),
-                      ),
-                    ),
+                        ) : null,
+                      )
+                    }),
                   )
                 : h(Empty, null, rows.length ? '当前筛选下没有合约' : '等待期权链数据…'),
-            )
-          : null,
-        enabled
-          ? h(
-              Section,
-              { title: '最近触发', count: recent.length },
-              recent.length
-                ? h(
-                    'div',
-                    { className: 'frr-list frr-recent-grid' },
-                    recent.slice().reverse().map((a, i) =>
-                      h(Item, {
-                        key: (a.code || '') + '|' + (a.at || '') + '|' + i,
-                        name: `${KIND_TEXT[a.kind] || '期权'} · ${a.name || a.code || ''}`,
-                        dir: a.dir === 'up' ? 1 : a.dir === 'down' ? -1 : 0,
-                        tag: h('span', { className: 'frr-tag' }, timeText(a.at)),
-                        meta: a.text || '',
-                      }),
-                    ),
-                  )
-                : h(Empty, null, '暂无触发；上方列出当前最接近触发的合约及未触发原因'),
             )
           : null,
         enabled
@@ -1242,7 +1338,7 @@ window.__ModuleLoader__.load({
                 : '快照记录：交易时段每 5 秒一次，依赖本页面保持运行，等待首次写入。',
             )
           : null,
-        h('p', { className: 'frr-note' }, '新浪商品期权链不提供成交量；这里只做异动发现，不构成交易建议。'),
+        h('p', { className: 'frr-note' }, '新浪商品期权链不提供成交量；这里只做异动发现，不构成交易建议。每个交易日首次触发使用较宽阈值侦测早期信号，触发后当日改用收紧阈值。'),
         enabled ? h('button', { className: 'frr-tab', onClick: refresh }, '刷新') : null,
       )
     }
@@ -1936,7 +2032,7 @@ window.__ModuleLoader__.load({
                       className: 'frr-tab' + (optionsEnabledDraft ? ' is-on' : ''),
                       onClick: () => setOptionsEnabledDraft((value) => !value),
                     }, optionsEnabledDraft ? '已启用' : '未启用'),
-                    h('span', { className: 'frr-hint' }, '默认关闭；启用后轮询豆一 a2701 期权链（新浪，延迟数据）'),
+                    h('span', { className: 'frr-hint' }, '默认关闭；启用后轮询 61 个活跃期权品种（新浪，延迟数据）'),
                   ),
                 ),
                 h('div', { className: 'frr-savebar' },

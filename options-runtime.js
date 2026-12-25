@@ -15,14 +15,20 @@ import {
   daysToExpiry,
 } from './options-model.js'
 import { selectOptionContracts } from './options-sources.js'
+import { tradingDayOf } from './trend-runtime.js'
 
 export const OPTION_DEFAULTS = {
   nearExpiryDte: 5, // 仅用于“末日期权”标签和颜色，不作为触发条件
-  minUnderlyingMove: 0.004, // 标的一日移动
-  minOptionMove: 0.2, // 期权一日涨幅
+  nearExpiryPushDte: 1, // DTE ≤ 1 的临期合约每个交易时段最多推送一次
+  firstMinUnderlyingMove: 0.004, // 当日首次触发使用原始较宽阈值
+  firstMinOptionMove: 0.2,
+  firstMinGammaContribution: 0.15,
+  minUnderlyingMove: 0.008, // 标的一日移动
+  minOptionMove: 0.3, // 期权一日涨幅
   minOpenInterest: 100,
+  minProductOpenInterest: 500, // 品种活跃度：选中合约中的最大持仓量门槛
   maxSpread: 0.05,
-  minGammaContribution: 0.15, // Gamma 贡献 / 实际价格变化
+  minGammaContribution: 0.2, // Gamma 贡献 / 实际价格变化
   minBidSize: 1,
   minAskSize: 1,
   rearmMove: 0.2, // 期权价格较上次触发价进一步上涨达到该幅度，才再次通知
@@ -48,7 +54,7 @@ function pct(v) {
   return Number.isFinite(v) ? (v * 100).toFixed(2) + '%' : '—'
 }
 
-export function isLikelyOpen(now) {
+function shanghaiClock(now) {
   try {
     const parts = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Shanghai',
@@ -59,17 +65,37 @@ export function isLikelyOpen(now) {
       hourCycle: 'h23',
     }).formatToParts(now)
     const get = (name) => parts.find((p) => p.type === name)?.value || ''
-    const wd = get('weekday')
-    if (wd === 'Sat' || wd === 'Sun') return false
-    const seconds = Number(get('hour')) * 3600 + Number(get('minute')) * 60 + Number(get('second') || 0)
-    return (
-      (seconds >= 9 * 3600 && seconds < 11 * 3600 + 30 * 60) ||
-      (seconds >= 13 * 3600 + 30 * 60 && seconds < 15 * 3600) ||
-      (seconds >= 21 * 3600 && seconds < 23 * 3600)
-    )
+    return {
+      weekday: get('weekday'),
+      year: get('year'),
+      month: get('month'),
+      day: get('day'),
+      seconds: Number(get('hour')) * 3600 + Number(get('minute')) * 60 + Number(get('second') || 0),
+    }
   } catch {
-    return true
+    return null
   }
+}
+
+function sessionName(seconds) {
+  if (seconds >= 9 * 3600 && seconds < 11 * 3600 + 30 * 60) return 'morning'
+  if (seconds >= 13 * 3600 + 30 * 60 && seconds < 15 * 3600) return 'afternoon'
+  if (seconds >= 21 * 3600 && seconds < 23 * 3600) return 'night'
+  return null
+}
+
+export function isLikelyOpen(now) {
+  const clock = shanghaiClock(now)
+  if (!clock) return true
+  if (clock.weekday === 'Sat' || clock.weekday === 'Sun') return false
+  return sessionName(clock.seconds) !== null
+}
+
+export function sessionKeyOf(now = new Date()) {
+  const clock = shanghaiClock(now)
+  if (!clock || clock.weekday === 'Sat' || clock.weekday === 'Sun') return null
+  const session = sessionName(clock.seconds)
+  return session ? `${clock.year}-${clock.month}-${clock.day}-${session}` : null
 }
 
 function readJson(file, fallback) {
@@ -112,7 +138,7 @@ export function loadRecent(file, underlying) {
         if (event?.type !== 'option' || event.underlying !== underlying) continue
         // 历史版本在收盘后和固定时间点产生的重复事件不再展示。
         if (!isLikelyOpen(new Date(Number(event.at)))) continue
-        if (event.repeat && !event.rearmByPrice) continue
+        if (event.repeat && !event.rearmByPrice && !event.nearExpirySessionPush) continue
         out.push({
           at: event.at,
           kind: 'option',
@@ -124,6 +150,8 @@ export function loadRecent(file, underlying) {
           text: event.text,
           nearExpiry: event.nearExpiry,
           repeat: !!event.repeat,
+          nearExpirySessionPush: !!event.nearExpirySessionPush,
+          firstTriggerOfDay: !!event.firstTriggerOfDay,
           triggerReason: event.triggerReason || event.text,
         })
       } catch {
@@ -157,7 +185,20 @@ export function createOptionsRuntime({
   if (typeof fetchChain !== 'function') throw new Error('options runtime 缺少 fetchChain')
   if (typeof fetchUnderlying !== 'function') throw new Error('options runtime 缺少 fetchUnderlying')
   const cfg = { ...OPTION_DEFAULTS, ...thresholds }
+  const firstCfg = {
+    ...cfg,
+    minUnderlyingMove: cfg.firstMinUnderlyingMove,
+    minOptionMove: cfg.firstMinOptionMove,
+    minGammaContribution: cfg.firstMinGammaContribution,
+  }
   const loaded = readJson(stateFile, {})
+  let initialized = loaded?.initialized === true || Object.keys(loaded?.lastAlertAt || {}).length > 0
+  let firstTriggerDay = typeof loaded?.firstTriggerDay === 'string'
+    ? loaded.firstTriggerDay
+    : (initialized ? tradingDayOf(now()) : null)
+  let lastNearExpirySession = typeof loaded?.lastNearExpirySession === 'string'
+    ? loaded.lastNearExpirySession
+    : null
   const lastAlertAt = new Map(
     Object.entries(loaded?.lastAlertAt || {}).filter(([, v]) => Number.isFinite(Number(v))),
   )
@@ -190,8 +231,11 @@ export function createOptionsRuntime({
 
   function persist() {
     writeJson(stateFile, {
+      initialized,
+      firstTriggerDay,
       lastAlertAt: Object.fromEntries(lastAlertAt),
       lastAlertPrice: Object.fromEntries(lastAlertPrice),
+      lastNearExpirySession,
       updatedAt: Date.now(),
     })
   }
@@ -222,7 +266,7 @@ export function createOptionsRuntime({
     )
   }
 
-  function evaluate(row, underlying, at) {
+  function evaluate(row, underlying, at, limits = cfg) {
     const dte = daysToExpiry(state.scope.expiry, now())
     const F = num(underlying?.last)
     const F0 = num(underlying?.prevSettle)
@@ -327,22 +371,22 @@ export function createOptionsRuntime({
     const optionMove = dP / prevPrice
     const expectedUnderlying = row.side === 'P' ? -1 : 1
     const directionOk = dF * expectedUnderlying > 0 && dP > 0
-    const underlyingOk = Math.abs(underlyingMove) >= cfg.minUnderlyingMove
-    const optionOk = optionMove >= cfg.minOptionMove
-    const gammaOk = gammaContribution >= cfg.minGammaContribution
+    const underlyingOk = Math.abs(underlyingMove) >= limits.minUnderlyingMove
+    const optionOk = optionMove >= limits.minOptionMove
+    const gammaOk = gammaContribution >= limits.minGammaContribution
     const modelOk = ivPrev != null && ivNow != null && gPrev != null
     const checks = [
       qualityCheck,
-      { key: 'underlying', label: '标的移动', pass: underlyingOk, value: pct(underlyingMove), threshold: `≥ ${(cfg.minUnderlyingMove * 100).toFixed(1)}%` },
-      { key: 'option', label: '期权涨幅', pass: optionOk, value: pct(optionMove), threshold: `≥ ${(cfg.minOptionMove * 100).toFixed(0)}%` },
+      { key: 'underlying', label: '标的移动', pass: underlyingOk, value: pct(underlyingMove), threshold: `≥ ${(limits.minUnderlyingMove * 100).toFixed(1)}%` },
+      { key: 'option', label: '期权涨幅', pass: optionOk, value: pct(optionMove), threshold: `≥ ${(limits.minOptionMove * 100).toFixed(0)}%` },
       { key: 'direction', label: '方向一致', pass: directionOk, value: directionOk ? '是' : '否', threshold: '看涨随标的上涨 / 看跌随标的下跌' },
-      { key: 'gamma', label: 'Gamma 贡献', pass: gammaOk, value: pct(gammaContribution), threshold: `≥ ${(cfg.minGammaContribution * 100).toFixed(0)}%` },
+      { key: 'gamma', label: 'Gamma 贡献', pass: gammaOk, value: pct(gammaContribution), threshold: `≥ ${(limits.minGammaContribution * 100).toFixed(0)}%` },
       { key: 'model', label: 'IV/Greeks', pass: modelOk, value: modelOk ? '可计算' : '不可计算', threshold: '可计算' },
     ]
     const blockers = checks.filter((c) => !c.pass).map((c) => `${c.label} ${c.value}（要求 ${c.threshold}）`)
     const candidate = blockers.length === 0
     const score =
-      Math.min(2, Math.abs(underlyingMove) / Math.max(cfg.minUnderlyingMove * 4, 1e-6)) +
+      Math.min(2, Math.abs(underlyingMove) / Math.max(limits.minUnderlyingMove * 4, 1e-6)) +
       Math.min(2, Math.min(optionMove, 3)) +
       (gammaContribution != null ? Math.min(2, Math.max(0, gammaContribution)) : 0)
 
@@ -369,14 +413,21 @@ export function createOptionsRuntime({
         ? `${state.scope.displayName || state.scope.underlying} 临近到期 Gamma 重定价`
         : blockers[0] || '未满足条件',
     }
-    result.triggerText = optionText(result)
+    result.triggerText = optionText(result, limits)
     return result
   }
 
+  function isNearExpiryPush(row) {
+    const dte = Number(row?.dte)
+    return Number.isFinite(dte) && dte >= 0 && dte <= Number(cfg.nearExpiryPushDte)
+  }
+
   async function tick({ underlying: providedUnderlying } = {}) {
-    const at = now().getTime()
+    const current = now()
+    const at = current.getTime()
+    const session = sessionKeyOf(current) || 'session'
     state.at = at
-    state.open = isLikelyOpen(now())
+    state.open = isLikelyOpen(current)
     state.alerts = []
     if (!state.open) {
       // 休市时没有新行情，直接返回上一轮结果；不请求新浪，也不写事件/快照。
@@ -390,27 +441,73 @@ export function createOptionsRuntime({
         providedUnderlying !== undefined ? Promise.resolve(providedUnderlying) : fetchUnderlying(),
       ])
       if (!underlying) throw new Error(`标的 ${state.scope.underlying} 无行情`)
+      const tradingDay = tradingDayOf(current)
+      const firstOfDay = firstTriggerDay !== tradingDay
+      const activeCfg = firstOfDay ? firstCfg : cfg
       const rows = []
       const selected = selectOptionContracts(chain || [], underlying?.last, 6)
+      const selectedOpenInterest = Math.max(0, ...selected.map((raw) => Number(raw.openInterest) || 0))
+      const productActive = selectedOpenInterest >= cfg.minProductOpenInterest
       for (const raw of selected) {
         if (!raw || !raw.code || !raw.side || !(raw.strike > 0)) continue
-        rows.push(evaluate(raw, underlying, at))
+        const row = evaluate(raw, underlying, at, activeCfg)
+        row.productOpenInterest = selectedOpenInterest
+        row.productActive = productActive
+        if (!productActive) {
+          row.checks = [
+            ...(row.checks || []),
+            {
+              key: 'activity',
+              label: '品种活跃度',
+              pass: false,
+              value: `最大持仓量 ${selectedOpenInterest}`,
+              threshold: `≥ ${cfg.minProductOpenInterest}`,
+            },
+          ]
+          row.blockers = [
+            ...(row.blockers || []),
+            `品种活跃度 最大持仓量 ${selectedOpenInterest}（要求 ≥ ${cfg.minProductOpenInterest}）`,
+          ]
+          if (row.status === 'candidate') {
+            row.status = 'watch'
+            row.reason = `品种活跃度不足：最大持仓量 ${selectedOpenInterest} < ${cfg.minProductOpenInterest}`
+          }
+        }
+        rows.push(row)
       }
       rows.sort((a, b) => (b.status === 'candidate') - (a.status === 'candidate') || b.score - a.score)
       state.rows = rows
       state.watch = rows.filter((r) => r.status === 'watch')
       state.candidates = rows.filter((r) => r.status === 'candidate')
       const emitted = []
-      if (state.open) for (const row of state.candidates) {
+      if (!initialized) {
+        // 新品种/首次扫描：记录当前候选基线，不补发历史触发。
+        for (const row of state.candidates) {
+          lastAlertAt.set(row.code, at)
+          lastAlertPrice.set(row.code, row.last)
+        }
+        if (state.candidates.some((row) => isNearExpiryPush(row))) lastNearExpirySession = session
+        if (state.candidates.length) firstTriggerDay = tradingDay
+        initialized = true
+        persist()
+      } else {
+        for (const row of state.candidates) {
         const prev = lastAlertAt.get(row.code)
         const prevPrice = Number(lastAlertPrice.get(row.code))
         const priceMoveSinceLast = prevPrice > 0 ? (row.last - prevPrice) / prevPrice : null
         // 固定时间到期不再单独重复通知；只有价格较上次触发价进一步上涨足够多才再次通知。
         const rearmByPrice = priceMoveSinceLast != null && priceMoveSinceLast >= cfg.rearmMove
-        if (Number.isFinite(prev) && !rearmByPrice) continue
+        const nearExpirySession = isNearExpiryPush(row)
+        if (nearExpirySession) {
+          if (lastNearExpirySession === session) continue
+        } else if (!firstOfDay && Number.isFinite(prev) && !rearmByPrice) {
+          continue
+        }
         const repeatMs = Number.isFinite(prev) ? at - prev : 0
         lastAlertAt.set(row.code, at)
         lastAlertPrice.set(row.code, row.last)
+        if (nearExpirySession) lastNearExpirySession = session
+        if (firstOfDay) firstTriggerDay = tradingDay
         const alert = {
           id: `${row.code}|option|${at}`,
           at,
@@ -424,9 +521,9 @@ export function createOptionsRuntime({
           price: row.last,
           pctFast: row.optionMove * 100,
           day: state.scope.expiry,
-          text: optionText(row) + (rearmByPrice
+          text: optionText(row, activeCfg) + (rearmByPrice
             ? ` · 大幅变动再触发（较上次 ${pct(priceMoveSinceLast)}，距上次 ${Math.max(1, Math.round(repeatMs / 60000))} 分钟）`
-            : ''),
+            : '') + (nearExpirySession ? ' · 临期合约本期仅提醒一次' : '') + (firstOfDay ? ' · 当日首次触发' : ''),
           triggerReason: row.triggerText || row.reason,
           repeat: repeatMs > 0,
           repeatAfterMs: repeatMs || null,
@@ -441,6 +538,8 @@ export function createOptionsRuntime({
           dte: row.dte,
           nearExpiry: !!row.nearExpiry,
           quoteQuality: row.quality,
+          nearExpirySessionPush: nearExpirySession,
+          firstTriggerOfDay: firstOfDay,
         }
         emitted.push(alert)
         appendEvent(eventsFile, {
@@ -462,6 +561,8 @@ export function createOptionsRuntime({
           dte: row.dte,
           nearExpiry: alert.nearExpiry,
           quoteQuality: row.quality,
+          nearExpirySessionPush: alert.nearExpirySessionPush,
+          firstTriggerOfDay: alert.firstTriggerOfDay,
           repeat: alert.repeat,
           repeatAfterMs: alert.repeatAfterMs,
           rearmByPrice: alert.rearmByPrice,
@@ -470,6 +571,8 @@ export function createOptionsRuntime({
           gammaShare: row.gammaShare,
           gammaContribution: row.gammaContribution,
         })
+        break
+        }
       }
       if (emitted.length) persist()
       state.alerts = emitted
@@ -502,13 +605,14 @@ export function createOptionsRuntime({
       candidates: state.candidates,
       recent: state.recent.slice(-20),
       thresholds: state.thresholds,
+      firstTriggerDay,
       error: state.error,
       lastSuccessAt: state.lastSuccessAt,
       quoteNote: '新浪期权链不提供成交量；买量/卖量为盘口挂单量，不能当成交量。',
     }
   }
 
-  function optionText(row) {
+  function optionText(row, limits = cfg) {
     const side = row.side === 'P' ? '看跌' : '看涨'
     const source = row.selection === 'oi' ? '持仓量档' : '近档'
     const underlyingName = state.scope.underlyingName || state.scope.displayName || ''
@@ -517,7 +621,7 @@ export function createOptionsRuntime({
     const iv = row.iv != null ? (row.iv * 100).toFixed(1) + '%' : '—'
     const prefix = row.status === 'candidate' ? '触发' : '观察'
     const expiryTag = row.nearExpiry ? '（末日期权）' : ''
-    return `${underlyingName} ${side}期权${prefix}（${source}）${expiryTag}：标的${dir} ${pct(row.underlyingMove)}（阈值 ${(cfg.minUnderlyingMove * 100).toFixed(1)}%）· 期权 ${pct(row.optionMove)}（阈值 ${(cfg.minOptionMove * 100).toFixed(0)}%）· DTE ${row.dte} 天 · Gamma 贡献 ${gamma}（阈值 ${(cfg.minGammaContribution * 100).toFixed(0)}%）· IV ${iv}`
+    return `${underlyingName} ${side}期权${prefix}（${source}）${expiryTag}：标的${dir} ${pct(row.underlyingMove)}（阈值 ${(limits.minUnderlyingMove * 100).toFixed(1)}%）· 期权 ${pct(row.optionMove)}（阈值 ${(limits.minOptionMove * 100).toFixed(0)}%）· DTE ${row.dte} 天 · Gamma 贡献 ${gamma}（阈值 ${(limits.minGammaContribution * 100).toFixed(0)}%）· IV ${iv}`
   }
 
   return { tick, state, body, scope: state.scope }

@@ -133,5 +133,147 @@
     "displayName": "豆油期权",
     "expiryRule": "dce-regular",
     "priority": 15
-  }
+  },
+  {
+    "product": "au",
+    "exchange": "shfe",
+    "sinaProduct": "au_o",
+    "underlyingName": "黄金",
+    "displayName": "黄金期权",
+    "expiryRule": "shfe-standard",
+    "priority": 16
+  },
+  {
+    "product": "oi",
+    "exchange": "czce",
+    "sinaProduct": "oi",
+    "underlyingName": "菜油",
+    "displayName": "菜油期权",
+    "expiryRule": "czce-standard",
+    "priority": 17
+  },
+  {
+    "product": "ru",
+    "exchange": "shfe",
+    "sinaProduct": "ru_o",
+    "underlyingName": "橡胶",
+    "displayName": "橡胶期权",
+    "expiryRule": "shfe-standard",
+    "priority": 18
+  },
+  {
+    "product": "lc",
+    "exchange": "gfex",
+    "sinaProduct": "lc_o",
+    "underlyingName": "碳酸锂",
+    "displayName": "碳酸锂期权",
+    "expiryRule": "gfex",
+    "priority": 19
+  },
+  {
+    "product": "si",
+    "exchange": "gfex",
+    "sinaProduct": "si_o",
+    "underlyingName": "工业硅",
+    "displayName": "工业硅期权",
+    "expiryRule": "gfex",
+    "priority": 20
+  },
+  {
+    "product": "b",
+    "exchange": "dce",
+    "sinaProduct": "b_o",
+    "underlyingName": "豆二",
+    "displayName": "豆二期权",
+    "expiryRule": "dce-regular",
+    "priority": 21
+  },
+  {
+    "product": "rm",
+    "exchange": "czce",
+    "sinaProduct": "rm",
+    "underlyingName": "菜粕",
+    "displayName": "菜粕期权",
+    "expiryRule": "czce-standard",
+    "priority": 22
+  },
+  {
+    "product": "pg",
+    "exchange": "dce",
+    "sinaProduct": "pg_o",
+    "underlyingName": "液化气",
+    "displayName": "液化石油气期权",
+    "expiryRule": "dce-regular",
+    "priority": 23
+  },
+  {
+    "product": "px",
+    "exchange": "czce",
+    "sinaProduct": "px",
+    "underlyingName": "PX",
+    "displayName": "对二甲苯期权",
+    "expiryRule": "czce-standard",
+    "priority": 24
+  },
+  {
+    "product": "sh",
+    "exchange": "czce",
+    "sinaProduct": "sh",
+    "underlyingName": "烧碱",
+    "displayName": "烧碱期权",
+    "expiryRule": "czce-standard",
+    "priority": 25
+  },
+  {
+    "product": "br",
+    "exchange": "shfe",
+    "sinaProduct": "br_o",
+    "underlyingName": "丁二烯橡胶",
+    "displayName": "丁二烯橡胶期权",
+    "expiryRule": "shfe-standard",
+    "priority": 26
+  },
+  {
+    "product": "pk",
+    "exchange": "czce",
+    "sinaProduct": "pk",
+    "underlyingName": "花生",
+    "displayName": "花生期权",
+    "expiryRule": "czce-standard",
+    "priority": 27
+  },
+  {"product":"ap","exchange":"czce","sinaProduct":"ap","underlyingName":"苹果","displayName":"苹果期权","expiryRule":"czce-standard","priority":28},
+  {"product":"cj","exchange":"czce","sinaProduct":"cj","underlyingName":"红枣","displayName":"红枣期权","expiryRule":"czce-standard","priority":29},
+  {"product":"fg","exchange":"czce","sinaProduct":"fg","underlyingName":"玻璃","displayName":"玻璃期权","expiryRule":"czce-standard","priority":30},
+  {"product":"pf","exchange":"czce","sinaProduct":"pf","underlyingName":"短纤","displayName":"短纤期权","expiryRule":"czce-standard","priority":31},
+  {"product":"sa","exchange":"czce","sinaProduct":"sa","underlyingName":"纯碱","displayName":"纯碱期权","expiryRule":"czce-standard","priority":34},
+  {"product":"sf","exchange":"czce","sinaProduct":"sf","underlyingName":"硅铁","displayName":"硅铁期权","expiryRule":"czce-standard","priority":35},
+  {"product":"sm","exchange":"czce","sinaProduct":"sm","underlyingName":"锰硅","displayName":"锰硅期权","expiryRule":"czce-standard","priority":36},
+  {"product":"so","exchange":"czce","sinaProduct":"so","underlyingName":"葵油","displayName":"葵油期权","expiryRule":"czce-standard","priority":37},
+  {"product":"ur","exchange":"czce","sinaProduct":"ur","underlyingName":"尿素","displayName":"尿素期权","expiryRule":"czce-standard","priority":38},
+  {"product":"cs","exchange":"dce","sinaProduct":"cs_o","underlyingName":"玉米淀粉","displayName":"玉米淀粉期权","expiryRule":"dce-regular","priority":40},
+  {"product":"jd","exchange":"dce","sinaProduct":"jd_o","underlyingName":"鸡蛋","displayName":"鸡蛋期权","expiryRule":"dce-regular","priority":42},
+  {"product":"jm","exchange":"dce","sinaProduct":"jm_o","underlyingName":"焦煤","displayName":"焦煤期权","expiryRule":"dce-regular","priority":43},
+  {"product":"l","exchange":"dce","sinaProduct":"l_o","underlyingName":"塑料","displayName":"塑料期权","expiryRule":"dce-regular","priority":44},
+  {"product":"lg","exchange":"dce","sinaProduct":"lg_o","underlyingName":"原木","displayName":"原木期权","expiryRule":"dce-regular","priority":45},
+  {"product":"lh","exchange":"dce","sinaProduct":"lh_o","underlyingName":"生猪","displayName":"生猪期权","expiryRule":"dce-regular","priority":46},
+  {"product":"p","exchange":"dce","sinaProduct":"p_o","underlyingName":"棕榈油","displayName":"棕榈油期权","expiryRule":"dce-regular","priority":47},
+  {"product":"pp","exchange":"dce","sinaProduct":"pp_o","underlyingName":"聚丙烯","displayName":"聚丙烯期权","expiryRule":"dce-regular","priority":48},
+  {"product":"v","exchange":"dce","sinaProduct":"v_o","underlyingName":"PVC","displayName":"PVC期权","expiryRule":"dce-regular","priority":49},
+  {"product":"pd","exchange":"gfex","sinaProduct":"pd_o","underlyingName":"钯","displayName":"钯期权","expiryRule":"gfex","priority":51},
+  {"product":"ps","exchange":"gfex","sinaProduct":"ps_o","underlyingName":"多晶硅","displayName":"多晶硅期权","expiryRule":"gfex","priority":52},
+  {"product":"pt","exchange":"gfex","sinaProduct":"pt_o","underlyingName":"铂","displayName":"铂期权","expiryRule":"gfex","priority":53},
+  {"product":"lu","exchange":"ine","sinaProduct":"lu_o","underlyingName":"低硫燃料油","displayName":"低硫燃料油期权","expiryRule":"shfe-fuel","priority":55},
+  {"product":"nr","exchange":"ine","sinaProduct":"nr_o","underlyingName":"20号胶","displayName":"20号胶期权","expiryRule":"shfe-standard","priority":56},
+  {"product":"sc","exchange":"ine","sinaProduct":"sc_o","underlyingName":"原油","displayName":"原油期权","expiryRule":"shfe-standard","priority":57},
+  {"product":"ao","exchange":"shfe","sinaProduct":"ao_o","underlyingName":"氧化铝","displayName":"氧化铝期权","expiryRule":"shfe-standard","priority":59},
+  {"product":"bu","exchange":"shfe","sinaProduct":"bu_o","underlyingName":"石油沥青","displayName":"石油沥青期权","expiryRule":"shfe-standard","priority":60},
+  {"product":"fu","exchange":"shfe","sinaProduct":"fu_o","underlyingName":"燃料油","displayName":"燃料油期权","expiryRule":"shfe-fuel","priority":62},
+  {"product":"hc","exchange":"shfe","sinaProduct":"hc_o","underlyingName":"热卷","displayName":"热卷期权","expiryRule":"shfe-standard","priority":63},
+  {"product":"ni","exchange":"shfe","sinaProduct":"ni_o","underlyingName":"镍","displayName":"镍期权","expiryRule":"shfe-standard","priority":64},
+  {"product":"pb","exchange":"shfe","sinaProduct":"pb_o","underlyingName":"铅","displayName":"铅期权","expiryRule":"shfe-standard","priority":66},
+  {"product":"sn","exchange":"shfe","sinaProduct":"sn_o","underlyingName":"锡","displayName":"锡期权","expiryRule":"shfe-standard","priority":67},
+  {"product":"sp","exchange":"shfe","sinaProduct":"sp_o","underlyingName":"纸浆","displayName":"纸浆期权","expiryRule":"shfe-standard","priority":68},
+  {"product":"ss","exchange":"shfe","sinaProduct":"ss_o","underlyingName":"不锈钢","displayName":"不锈钢期权","expiryRule":"shfe-standard","priority":69},
+  {"product":"zn","exchange":"shfe","sinaProduct":"zn_o","underlyingName":"锌","displayName":"锌期权","expiryRule":"shfe-standard","priority":70}
 ]

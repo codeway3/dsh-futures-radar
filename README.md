@@ -13,8 +13,8 @@ stop / take-profit**, journalling every alert for post-trade review.
 
 ## Options-anomaly MVP (0.2.0)
 
-- Covers 15 active commodity option products (ranked by current open interest:
-  `m/c/eg/ma/eb/rb/i/ag/a/cf/al/ta/sr/cu/y`), separate from the trend state machine and its journal.
+- Covers 61 Sina commodity option products with a matching futures product and an active option market (selected-contract max open interest ≥ 500 lots; including nickel `ni` and tin `sn`), separate from the trend state machine and its journal. The options tab defaults to candidate products and adds exchange filters, search and collapsible product groups for scanning at scale.
+- Alert noise controls: the first scan only establishes a price baseline without back-filling alerts; each product emits at most one alert per scan (the highest-scoring candidate). The **first alert of each trading day** (night session belongs to the next trading day) uses the original low thresholds 0.4% underlying move / 20% option move / 15% Gamma contribution for early attention; subsequent alerts that day use the tightened 0.8% / 30% / 20% thresholds. Near-expiry contracts (DTE ≤ 1) may alert once per trading session.
 - Each product automatically uses its nearest expiry without a fixed 30-day filter and tracks only the two nearest strikes on the
   call side, the two nearest strikes on the put side, and the two largest remaining open-interest
   contracts: 6 contracts per product.
@@ -30,7 +30,7 @@ stop / take-profit**, journalling every alert for post-trade review.
 - The options tab shows each contract's blocking conditions, the post-trigger text and recent
   triggers; the alert text includes the underlying's Chinese name, direction, selection source,
   specific trigger checks. A contract only alerts again after its option price rises at least another
-  20% from the last alert; fixed elapsed time alone never repeats it, and no option alerts fire after close.
+  20% from the last alert; fixed elapsed time alone never repeats it, and no option alerts fire after close. Near-expiry contracts (DTE ≤ 1) are the exception: they can alert once per morning/afternoon/night session.
 - Snapshot recorder: while options are enabled and the page is running, every 5 seconds during
   trading hours the selected contract quotes are appended to
   `~/.dsh/futures-radar/options/snapshots/YYYY-MM-DD.ndjson.gz` (one JSON tick per line) for later
@@ -122,7 +122,7 @@ Options data lives under `~/.dsh/futures-radar/options/`:
   for all 90 selected contracts; nothing is recorded while the page is closed, so gaps are expected;
 - `current-view.json` — the last complete display state, used to restore the options page after a plugin reload
   or while the market is closed; if missing, the latest snapshot is used as a fallback;
-- `state-<product>.json` — only the last trigger time/price used for the 20% re-arm rule, not quote history.
+- `state-<product>.json` — last trigger time/price, first-scan baseline flag, the trading day of the first trigger and the session of the last near-expiry push; not quote history.
 
 Offline replay (no radar process or network needed):
 
@@ -313,7 +313,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service). It also consumes the shared **`dsh-futures-data`** service via `inject: ['webServer', 'futuresData']` for snapshots, weighted daily bars, options and calendar data. `package.json` pins the published GitHub tag `codeway3/dsh-futures-data#v0.1.0`; standalone/published installs must install the base package as a resolvable dependency too.
+Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service). It also consumes the shared **`dsh-futures-data`** service via `inject: ['webServer', 'futuresData']` for snapshots, weighted daily bars, options and calendar data. `package.json` pins the published GitHub tag `codeway3/dsh-futures-data#v0.1.1`; standalone/published installs must install the base package as a resolvable dependency too.
 
 1. Link or copy this package into the profile's `node_modules`:
 

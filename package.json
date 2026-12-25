@@ -1,6 +1,6 @@
 {
   "name": "dsh-futures-radar",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "DSH 插件：期货趋势雷达，基于加权指数的日线突破策略（临近/触发/止盈止损提醒，落盘复盘）",
   "keywords": [
     "dsh",
@@ -81,7 +81,7 @@
     "smoke": "node scripts/render-smoke.cjs"
   },
   "dependencies": {
-    "dsh-futures-data": "github:codeway3/dsh-futures-data#v0.1.0"
+    "dsh-futures-data": "github:codeway3/dsh-futures-data#v0.1.1"
   },
   "devDependencies": {
     "react": "^19.3.1",

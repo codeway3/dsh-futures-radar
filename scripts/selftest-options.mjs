@@ -36,6 +36,13 @@ const AT = Date.parse('2026-12-15T03:25:00Z') // 上海 11:25
 const NOW = () => new Date(AT)
 const META = { underlying: 'a2701', underlyingName: '豆一', expiry: '2026-12-16', displayName: '豆一期权' }
 
+function initializedStateFile(overrides = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-option-state-'))
+  const file = path.join(dir, 'state.json')
+  fs.writeFileSync(file, JSON.stringify({ initialized: true, lastAlertAt: {}, lastAlertPrice: {}, ...overrides }))
+  return file
+}
+
 function chain({ bid = '38.000', ask = '39.000', last = '38.500', pct = 108.11, oi = '15653' } = {}) {
   return parseOptionChain(
     {
@@ -61,6 +68,7 @@ function runtime({
     fetchChain: async () => rows,
     fetchUnderlying: async () => underlying,
     now,
+    stateFile: initializedStateFile(),
     thresholds: { staleMs: 10 ** 12 },
   })
 }
@@ -211,6 +219,7 @@ test('固定时间到期但价格和状态没有变化，不重复告警', async
     fetchChain: async () => chain(),
     fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
     now: () => new Date(at),
+    stateFile: initializedStateFile(),
     thresholds: { staleMs: 10 ** 12 },
   })
   const first = await rt.tick()
@@ -257,10 +266,11 @@ test('价格较上次触发进一步上涨 20% 才再次告警', async () => {
   let at = AT
   let rows = chain()
   const rt = createOptionsRuntime({
-    meta: META,
+    meta: { ...META, expiry: '2027-01-10' },
     fetchChain: async () => rows,
     fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
     now: () => new Date(at),
+    stateFile: initializedStateFile(),
     thresholds: { staleMs: 10 ** 12 },
   })
   const first = await rt.tick()
@@ -271,6 +281,127 @@ test('价格较上次触发进一步上涨 20% 才再次告警', async () => {
   assert.equal(second.alerts.length, 1)
   assert.equal(second.alerts[0].rearmByPrice, true)
   assert.ok(second.alerts[0].text.includes('大幅变动再触发'))
+})
+
+test('当日首次触发用原始低阈值，触发后当日切换为收紧阈值，次交易日重置', async () => {
+  let at = AT
+  const stateFile = initializedStateFile({ firstTriggerDay: '2026-12-14' })
+  const rt = createOptionsRuntime({
+    meta: { ...META, expiry: '2027-01-10' },
+    fetchChain: async () => chain({ pct: 22 }),
+    fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
+    now: () => new Date(at),
+    stateFile,
+    thresholds: { staleMs: 10 ** 12 },
+  })
+  const first = await rt.tick()
+  assert.equal(first.candidates.length, 1)
+  assert.equal(first.alerts.length, 1)
+  assert.equal(first.alerts[0].firstTriggerOfDay, true)
+  assert.ok(first.alerts[0].text.includes('阈值 0.4%'))
+  assert.ok(first.alerts[0].text.includes('阈值 20%'))
+  assert.ok(first.alerts[0].text.includes('阈值 15%'))
+  assert.ok(first.alerts[0].text.includes('当日首次触发'))
+  const second = await rt.tick()
+  assert.equal(second.candidates.length, 0)
+  assert.equal(second.alerts.length, 0)
+
+  at = Date.parse('2026-12-16T01:05:00Z') // 下一交易日上海 09:05
+  const nextDay = await rt.tick()
+  assert.equal(nextDay.candidates.length, 1)
+  assert.equal(nextDay.alerts.length, 1)
+  assert.equal(nextDay.alerts[0].firstTriggerOfDay, true)
+})
+
+test('旧状态缺少 firstTriggerDay 时，迁移当天不误判为当日首次触发', async () => {
+  const rt = createOptionsRuntime({
+    meta: { ...META, expiry: '2027-01-10' },
+    fetchChain: async () => chain({ pct: 22 }),
+    fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
+    now: NOW,
+    stateFile: initializedStateFile({ initialized: undefined, lastAlertAt: { legacy: 1 }, lastAlertPrice: { legacy: 1 } }),
+    thresholds: { staleMs: 10 ** 12 },
+  })
+  const body = await rt.tick()
+  assert.equal(body.candidates.length, 0)
+  assert.equal(body.alerts.length, 0)
+})
+
+test('首次扫描只建立基线，不补发历史触发', async () => {
+  let at = AT
+  let rows = chain()
+  const rt = createOptionsRuntime({
+    meta: { ...META, expiry: '2027-01-10' },
+    fetchChain: async () => rows,
+    fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
+    now: () => new Date(at),
+    thresholds: { staleMs: 10 ** 12 },
+  })
+  const first = await rt.tick()
+  assert.equal(first.candidates.length, 1)
+  assert.equal(first.alerts.length, 0)
+  const second = await rt.tick()
+  assert.equal(second.alerts.length, 0)
+  at += 2 * 60 * 1000
+  rows = chain({ bid: '69.000', ask: '71.000', last: '70.000', pct: 300 })
+  const third = await rt.tick()
+  assert.equal(third.alerts.length, 1)
+  assert.equal(third.alerts[0].rearmByPrice, true)
+})
+
+test('同一品种每次扫描最多推送分数最高的一个合约', async () => {
+  const base = chain()
+  const rows = [
+    base[0],
+    { ...base[0], code: 'a2701P5099', display: 'a2701-P-5099' },
+  ]
+  const rt = createOptionsRuntime({
+    meta: META,
+    fetchChain: async () => rows,
+    fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
+    now: NOW,
+    stateFile: initializedStateFile(),
+    thresholds: { staleMs: 10 ** 12 },
+  })
+  const body = await rt.tick()
+  assert.ok(body.candidates.length >= 2)
+  assert.equal(body.alerts.length, 1)
+})
+
+test('临期合约每个交易时段最多推送一次', async () => {
+  let at = AT
+  let rows = chain()
+  const rt = createOptionsRuntime({
+    meta: META,
+    fetchChain: async () => rows,
+    fetchUnderlying: async () => ({ code: 'A2701', last: 5067, prevSettle: 5170 }),
+    now: () => new Date(at),
+    stateFile: initializedStateFile(),
+    thresholds: { staleMs: 10 ** 12 },
+  })
+  const morning = await rt.tick()
+  assert.equal(morning.alerts.length, 1)
+  at += 2 * 60 * 1000
+  rows = chain({ bid: '69.000', ask: '71.000', last: '70.000', pct: 300 })
+  const sameSession = await rt.tick()
+  assert.equal(sameSession.alerts.length, 0)
+  at = Date.parse('2026-12-15T05:35:00Z') // 上海 13:35 下午开盘
+  rows = chain()
+  const afternoon = await rt.tick()
+  assert.equal(afternoon.alerts.length, 1)
+  assert.equal(afternoon.alerts[0].nearExpirySessionPush, true)
+  assert.ok(afternoon.alerts[0].text.includes('临期合约本期仅提醒一次'))
+  const afternoonAgain = await rt.tick()
+  assert.equal(afternoonAgain.alerts.length, 0)
+})
+
+test('品种最大持仓量低于 500 时降级为观察且不推送', async () => {
+  const rt = runtime({ rows: chain({ oi: '400' }) })
+  const body = await rt.tick()
+  assert.equal(body.candidates.length, 0)
+  assert.equal(body.alerts.length, 0)
+  assert.equal(body.rows[0].status, 'watch')
+  assert.ok(body.rows[0].blockers.some((item) => String(item).includes('品种活跃度')))
 })
 
 test('买卖价缺失只进入观察，不进入候选', async () => {
@@ -360,6 +491,17 @@ test('可以从最新快照恢复上一轮盘面', async () => {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('期权目录覆盖新浪全部可交易商品期权，且品种唯一', () => {
+  const list = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, '..', 'data', 'options-catalog.json'), 'utf8'))
+  const products = list.map((item) => item.product)
+  assert.equal(new Set(products).size, products.length)
+  assert.equal(list.length, 61)
+  for (const product of ['au', 'oi', 'ru', 'lc', 'si', 'b', 'rm', 'pg', 'px', 'sh', 'br', 'pk', 'ni', 'sn', 'zn', 'pb', 'ss', 'sc', 'lu', 'ps', 'pt', 'pd']) assert.ok(products.includes(product), `missing ${product}`)
+  for (const product of ['pl', 'pr', 'bz', 'j', 'li', 'bc', 'ad', 'cm', 'op']) assert.ok(!products.includes(product), `low-liquidity product still monitored: ${product}`)
+  assert.ok(!products.includes('zc'), '动力煤无对应底座期货目录，不纳入期权扫描')
+  assert.equal(new Set(list.map((item) => item.expiryRule)).size, 5)
 })
 
 for (const [name, fn] of tests) {

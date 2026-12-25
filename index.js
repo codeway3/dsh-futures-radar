@@ -15,9 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { sectorOf } from './sectors.js'
 import { openJournal, defaultJournalPath } from './journal.js'
 import { createTrendRuntime } from './trend-runtime.js'
-import { createOptionsRuntime, isLikelyOpen, loadRecent } from './options-runtime.js'
 import { optionExpiryDate, shanghaiDate } from './options-model.js'
 import { readLatestSnapshot, recordOptionSnapshot, snapshotDir } from './options-snapshots.js'
+
+const { createOptionsRuntime, isLikelyOpen, loadRecent } = await import(`./options-runtime.js?reload=${Date.now()}-first-trigger-2`)
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROUTE = '/futures-radar/api'
@@ -344,7 +345,7 @@ export function apply(ctx) {
 
       if (op === 'options') {
         // 休市时直接复用上一轮结果，绝不请求新浪、不做品种页面发现。
-        // 否则 30 秒轮询仍会拉 15 个品种的页面/期权链，网络波动时会弹出 timeout。
+        // 否则 30 秒轮询仍会拉全部 61 个品种的页面/期权链，网络波动时会弹出 timeout。
         if (!isLikelyOpen(new Date())) {
           const bodies = await Promise.all(Array.from(optionsRuntimes.values()).map(async (runtime) => {
             try {
@@ -429,6 +430,7 @@ export function apply(ctx) {
         const results = await Promise.all(resolved.map(async ({ cfg, meta, error }) => {
           const scope = {
             product: cfg.product,
+            exchange: cfg.exchange,
             underlyingName: meta?.underlyingName || cfg.underlyingName || null,
             displayName: cfg.displayName,
             underlying: meta?.underlying || null,
@@ -515,11 +517,12 @@ export function apply(ctx) {
             sectorOf,
             fetchSnapshots,
             fetchBars: async (varLower, { begin, end } = {}) => {
+              const toDate = (v) => String(v || '').replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3')
               const { data } = await ctx.futuresData.getDailyBars({
                 code: `${String(varLower).toUpperCase()}0`,
                 series: 'weighted',
-                from: begin,
-                to: end,
+                from: toDate(begin),
+                to: toDate(end),
               })
               return data.map((bar) => ({
                 date: bar.date,
