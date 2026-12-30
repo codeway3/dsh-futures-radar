@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   TREND_DEFAULTS, REBOUND_CONFIG, SIZING_PROFILES, RUNTIME_PROFILE_KEYS, STRATEGIES, DEFAULT_STRATEGY_KEYS, computeSeries, buildPlan,
-  breakoutSignal, reboundSignal, stopLevel, liquidityOk, positionLots, admitExposure, closeExit, planVariety,
+  stopLevel, liquidityOk, positionLots, admitExposure, closeExit, planVariety, diagnoseVariety,
 } from './trend.js'
 import { buildMonitorLevels, evaluateOne, MONITOR_DEFAULTS } from './trend-monitor.js'
 import { fetchEastmoneyKline, fetchEastmoneyQuoteBar, fetchEastmoneyMarketDaily } from './eastmoney.js'
@@ -255,6 +255,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     rejectedTasks: [], // 被组合层拒绝的开仓（给确认卡片标注）
     seen: new Set(),
     seenDay: today(),
+    triggeredByDay: new Map(), // day → Set(code)，当天触发过的完整集合（不随 recent 50 条截断）
     confirmSent: new Set(), // 已推送过的收盘确认，按 code|confirm|day，不随 seen 清空
     exitSent: new Set(), // 已推送过的持仓退出，按 code|exit|day，不随 seen 清空（21:00 跨日不能重推）
     ratioAnchor: new Map(), // code|signalDay → 主连/加权比价，首次确认后固化
@@ -366,6 +367,12 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       if (Array.isArray(rt?.backfilledKeys)) state.backfilledKeys = new Set(rt.backfilledKeys.slice(-100))
       if (Array.isArray(rt?.confirmSent)) state.confirmSent = new Set(rt.confirmSent.slice(-500))
       if (Array.isArray(rt?.exitSent)) state.exitSent = new Set(rt.exitSent.slice(-500))
+      if (Array.isArray(rt?.triggeredByDay)) {
+        state.triggeredByDay = new Map(rt.triggeredByDay
+          .filter((e) => Array.isArray(e) && typeof e[0] === 'string' && Array.isArray(e[1]))
+          .slice(-5)
+          .map(([day, list]) => [day, new Set(list.map(String).slice(0, 500))]))
+      }
       if (Number(rt?.ratioAnchorVersion) === RATIO_ANCHOR_VERSION && rt?.ratioAnchor && typeof rt.ratioAnchor === 'object') {
         state.ratioAnchor = new Map(Object.entries(rt.ratioAnchor).slice(-500))
       }
@@ -434,6 +441,10 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         backfilledKeys: Array.from(state.backfilledKeys || []).slice(-100),
         confirmSent: Array.from(state.confirmSent || []).slice(-500),
         exitSent: Array.from(state.exitSent || []).slice(-500),
+        triggeredByDay: Array.from((state.triggeredByDay || new Map()).entries())
+          .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+          .slice(-5)
+          .map(([day, set]) => [day, Array.from(set)]),
         ratioAnchorVersion: RATIO_ANCHOR_VERSION,
         ratioAnchor: Object.fromEntries(Array.from(state.ratioAnchor || new Map()).slice(-500)),
         ratioJumpLogged: Array.from(state.ratioJumpLogged || []).slice(-200),
@@ -441,6 +452,25 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         gapLogged: Array.from(state.gapLogged || []).slice(-500),
       }))
     } catch { /* 运行态写失败不影响主流程 */ }
+  }
+
+  /** 记录某交易日触发过的品种；只保留最近几天，收盘确认按日读取。 */
+  function addTriggered(day, code) {
+    const d = String(day || '')
+    const c = String(code || '').toUpperCase()
+    if (!d || !c) return
+    let set = state.triggeredByDay.get(d)
+    if (!set) {
+      set = new Set()
+      state.triggeredByDay.set(d, set)
+    }
+    if (!set.has(c) && set.size < 500) set.add(c)
+    if (state.triggeredByDay.size > 5) {
+      const keep = Array.from(state.triggeredByDay.keys()).sort().slice(-5)
+      for (const key of Array.from(state.triggeredByDay.keys())) {
+        if (!keep.includes(key)) state.triggeredByDay.delete(key)
+      }
+    }
   }
 
   /**
@@ -481,6 +511,7 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         if (ev?.kind === 'zero-lot' && ev.code && ev.entryDate) {
           state.zeroAlerted.add(`${ev.code}|${ev.entryDate}`)
         }
+        if (ev?.kind === 'trigger' && ev.code && ev.day) addTriggered(ev.day, ev.code)
         if (days.has(ev?.day) && ev.code && ev.kind) state.seen.add(`${ev.code}|${ev.kind}|${ev.day}`)
       } catch {
         /* 坏行跳过 */
@@ -947,50 +978,57 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
     const enabled = (Array.isArray(state.strategies) ? state.strategies : DEFAULT_STRATEGY_KEYS)
     const canBreakout = enabled.includes('breakout')
     const canRebound = enabled.includes('rebound')
-    const noted = new Set(
-      state.recent.filter((a) => a.day === day && a.kind === 'trigger').map((a) => a.code),
-    )
+    // 触发集合用按日持久化的完整列表，不能用 recent（只有 50 条，会被后来的提醒挤掉）
+    const noted = new Set([
+      ...(state.triggeredByDay.get(day) || []),
+      ...state.recent.filter((a) => a.day === day && a.kind === 'trigger').map((a) => a.code),
+    ])
     const unconfirmed = []
-    const accOpen = new Set(
-      state.tasks.filter((t) => t.action === 'open' || t.action === 'reverse').map((t) => t.code),
-    )
-    const rejectMap = new Map((state.rejectedTasks || []).map((t) => [t.code, t.reject]))
-    for (const code of codes) {
-      const v = varietyOf(code)
-      const bars = state.bars[v]
-      if (!bars || bars.length < TREND_DEFAULTS.warmup) continue
-      const name = catalogByCode?.get?.(code)?.label || catalogByCode?.get?.(code)?.name || v
-      // 该品种自己的末根不是今天 → 数据未定稿：不确认，但要显式列出，避免「有任务没确认」的静默分裂
-      if (bars[bars.length - 1].date !== day) {
-        const hasTask = state.tasks.some((t) => t.code === code && (t.action === 'open' || t.action === 'reverse'))
-        if (noted.has(code) || hasTask) {
-          unconfirmed.push({ code, name, reason: `日线未定稿（末根 ${bars[bars.length - 1].date}）` })
-        }
-        continue
+    const taskOf = (code, channel) => (state.tasks || []).find((t) =>
+      t.code === code && (t.channel || 'main') === channel && (t.action === 'open' || t.action === 'reverse'))
+    const rejectedOf = (code, channel) => (state.rejectedTasks || []).find((t) =>
+      t.code === code && (t.channel || 'main') === channel)
+    const zeroOf = (code, channel) => (state.zeroLots || []).find((p) =>
+      p.code === code && (p.channel || 'main') === channel)
+    const pushUnconfirmed = (item) => {
+      const channel = item.channel || 'main'
+      if (!unconfirmed.some((u) => u.code === item.code && (u.channel || 'main') === channel)) {
+        unconfirmed.push({ ...item, channel })
       }
-      const series = computeSeries(bars, activeCfg)
-      if (!liquidityOk(series, activeCfg, v)) continue
-      const row = series[series.length - 1]
-      const sig = canBreakout ? breakoutSignal(row, activeCfg) : 0
-      if (sig) {
-        const heldNow = (state.manual || []).some((p) => p.code === code)
-        let accepted = true
-        let reject = null
-        if (heldNow && !accOpen.has(code)) {
-          accepted = false
-          reject = '真实持仓已持有，不加仓'
-        } else if (!accOpen.has(code)) {
-          accepted = false
-          reject = rejectMap.get(code) || '未进入明日开仓计划（去重/组合层）'
+    }
+    const acceptanceOf = (code, channel) => {
+      const openTask = taskOf(code, channel)
+      if (openTask) return { accepted: true, reject: null, openTask }
+      if ((state.manual || []).some((p) => p.code === code)) {
+        return { accepted: false, reject: '真实持仓已持有，不加仓', openTask: null }
+      }
+      if ((state.skipped || []).includes(`${code}|${day}`)) {
+        return { accepted: false, reject: '已选择不买入（本次跳过）', openTask: null }
+      }
+      const rejected = rejectedOf(code, channel)
+      if (rejected?.reject) return { accepted: false, reject: rejected.reject, openTask: null }
+      const zero = zeroOf(code, channel)
+      if (zero) {
+        return {
+          accepted: false,
+          reject: `0 手（${zero.allocReason || zero.reason || '当前权益/风险预算不足'}）`,
+          openTask: null,
         }
-        const mult = multipliers.contracts[varietyOf(code)] || null
+      }
+      return { accepted: false, reject: '未进入明日开仓计划（组合层）', openTask: null }
+    }
+    const makeConfirmed = ({ code, name, row, sig, channel, strategy, strategies, cfg }) => {
+      const { accepted: baseAccepted, reject: baseReject, openTask } = acceptanceOf(code, channel)
+      const mult = multipliers.contracts[varietyOf(code)] || null
       const r = ratioOf(code, day)
       // 手数按主连等价价算（加权价 × 比价），与真实成交口径一致
-      const estStop = roundPrice(stopLevel(row, { dir: sig, entryPrice: row.c }, activeCfg) * r, code)
+      const estStop = roundPrice(stopLevel(row, { dir: sig, entryPrice: row.c }, cfg) * r, code)
       const entryMain = roundPrice(row.c * r, code)
       const size = equity > 0 && mult
         ? positionLots({ entryPrice: entryMain, stopPrice: estStop, equity, riskPct: activeCfg.riskPct, maxWeightPct: activeCfg.maxWeightPct, multiplier: mult })
         : null
+      let accepted = baseAccepted
+      let reject = baseReject
       if (!size || size.lots === 0) {
         accepted = false
         reject = !mult ? '无法定仓：缺少合约乘数'
@@ -1003,46 +1041,100 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       const riskYuan = size?.lots && mult ? risk * mult * size.lots : null
       const riskPerLot = mult ? risk * mult : null
       const requiredEquity = riskPerLot && activeCfg.riskPct > 0 ? riskPerLot / (activeCfg.riskPct / 100) : null
-      const openTask = state.tasks.find((t) => t.code === code && (t.action === 'open' || t.action === 'reverse'))
-      confirmed.push({
-        code, name, day, dir: sig, channel: 'main', strategy: 'breakout',
-        strategies: openTask?.strategies || ['breakout'], close: row.c, closeMain: entryMain, vr: row.vr, multiplier: mult,
+      return {
+        code, name, day, dir: sig, channel, strategy,
+        strategies: openTask?.strategies || strategies, close: row.c, closeMain: entryMain, vr: row.vr, multiplier: mult,
         entryRef: entryMain, stop: estStop, tp, risk, riskYuan, estStop, ratio: r, lots: size?.lots ?? 0,
         riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
         accepted, reject,
-      })
-      } else if (canBreakout && noted.has(code)) {
-        unconfirmed.push({ code, name, reason: whyNotConfirmed(row) })
+      }
+    }
+    const notNewOpen = (inspected, row) => {
+      if (inspected.stoppedToday) {
+        return {
+          kind: 'stopped',
+          reason: `今日盘中已止损（${inspected.stoppedToday.exitDate || day}），不重复开仓`,
+        }
+      }
+      if (inspected.planned?.action === 'reverse' && inspected.held) {
+        return {
+          kind: 'reverse',
+          reason: `已有前序信号 ${inspected.held.signalDate || '日期未知'}（${inspected.held.dir > 0 ? '多' : '空'}），本次为平仓反手信号，不是新开仓信号`,
+        }
+      }
+      if (inspected.held) {
+        return {
+          kind: 'holding',
+          reason: `已有前序信号 ${inspected.held.signalDate || '日期未知'}（${inspected.held.dir > 0 ? '多' : '空'}）并在 ${inspected.held.entryDate || '次日'} 入场，策略状态为持有；本次不是新开仓信号`,
+        }
+      }
+      if (inspected.daysSinceLastSignal != null && !inspected.dedupeOk) {
+        const remain = Math.max(0, inspected.dedupeDays - inspected.daysSinceLastSignal)
+        return {
+          kind: 'dedupe',
+          reason: `信号去重：上次信号 ${inspected.lastSignalDate || '日期未知'}，距今 ${inspected.daysSinceLastSignal} 个交易日，窗口 ${inspected.dedupeDays} 日（还差 ${remain} 个交易日）`,
+        }
+      }
+      return { kind: 'rule', reason: '策略状态机未判定为新开仓信号' }
+    }
+    for (const code of codes) {
+      const v = varietyOf(code)
+      const bars = state.bars[v]
+      if (!bars || bars.length < TREND_DEFAULTS.warmup) continue
+      const name = catalogByCode?.get?.(code)?.label || catalogByCode?.get?.(code)?.name || v
+      // 该品种自己的末根不是今天 → 数据未定稿：不确认，但要显式列出，避免「有任务没确认」的静默分裂
+      if (bars[bars.length - 1].date !== day) {
+        const hasTask = state.tasks.some((t) => t.code === code && (t.action === 'open' || t.action === 'reverse'))
+        if (noted.has(code) || hasTask) {
+          pushUnconfirmed({ code, name, kind: 'data', reason: `日线未定稿（末根 ${bars[bars.length - 1].date}）` })
+        }
+        continue
+      }
+      const series = computeSeries(bars, activeCfg)
+      if (!liquidityOk(series, activeCfg, v)) continue
+      const row = series[series.length - 1]
+      const sector = sectorOf ? sectorOf(code) : '其他'
+      let breakoutConfirmed = false
+      if (canBreakout) {
+        const inspected = diagnoseVariety(series, {
+          cfg: activeCfg, channel: 'main', sector, fromDate: state.startDate || null,
+        })
+        if (inspected.planned?.action === 'open') {
+          breakoutConfirmed = true
+          confirmed.push(makeConfirmed({
+            code, name, row, sig: inspected.planned.dir, channel: 'main', strategy: 'breakout',
+            strategies: ['breakout'], cfg: activeCfg,
+          }))
+        } else if (inspected.rawSignal) {
+          const detail = notNewOpen(inspected, row)
+          pushUnconfirmed({
+            code, name, channel: 'main', kind: detail.kind, reason: detail.reason,
+            dir: inspected.rawSignal, lastSignalDate: inspected.lastSignalDate,
+            daysSinceLastSignal: inspected.daysSinceLastSignal, dedupeDays: inspected.dedupeDays,
+          })
+        } else if (noted.has(code)) {
+          pushUnconfirmed({ code, name, channel: 'main', kind: 'rule', reason: whyNotConfirmed(row) })
+        }
       }
       // 辅2 反弹开仓不在 trigger 链里，但任务链会开仓，确认清单必须覆盖
-      if (!sig && canRebound) {
-        const rbTask = state.tasks.find((t) => t.code === code && t.action === 'open' && t.channel === 'rebound')
-        const rbRejected = (state.rejectedTasks || []).find((t) => t.code === code && t.channel === 'rebound')
-        if (rbTask || rbRejected) {
-          const seriesR = computeSeries(bars, REBOUND_CONFIG)
-          const rowR = seriesR[seriesR.length - 1]
-          const sigR = reboundSignal(seriesR, seriesR.length - 1, REBOUND_CONFIG)
-          if (sigR) {
-            const mult = multipliers.contracts[varietyOf(code)] || null
-            const r = ratioOf(code, day)
-            const entryMain = roundPrice(rowR.c * r, code)
-            const estStop = roundPrice(stopLevel(rowR, { dir: sigR, entryPrice: rowR.c }, REBOUND_CONFIG) * r, code)
-            const risk = Math.abs(entryMain - estStop)
-            const tp = roundPrice(sigR > 0 ? entryMain + 2 * risk : entryMain - 2 * risk, code)
-            const size = equity > 0 && mult
-              ? positionLots({ entryPrice: entryMain, stopPrice: estStop, equity, riskPct: activeCfg.riskPct, maxWeightPct: activeCfg.maxWeightPct, multiplier: mult })
-              : null
-            const riskYuan = size?.lots && mult ? risk * mult * size.lots : null
-            const riskPerLot = mult ? risk * mult : null
-            const requiredEquity = riskPerLot && activeCfg.riskPct > 0 ? riskPerLot / (activeCfg.riskPct / 100) : null
-            confirmed.push({
-              code, name, day, dir: sigR, channel: 'rebound', strategy: 'rebound', strategies: ['rebound'], close: rowR.c, closeMain: entryMain, vr: rowR.vr,
-              multiplier: mult, entryRef: entryMain, stop: estStop, tp, risk,
-              riskYuan,
-              riskPerLot, requiredEquity, riskPct: riskPerLot && equity > 0 ? (riskPerLot / equity) * 100 : null,
-              estStop, ratio: r, lots: size?.lots ?? 0, accepted: !!rbTask, reject: rbRejected?.reject ?? null,
-            })
-          }
+      if (canRebound && !breakoutConfirmed) {
+        const seriesR = computeSeries(bars, REBOUND_CONFIG)
+        const rowR = seriesR[seriesR.length - 1]
+        const inspectedR = diagnoseVariety(seriesR, {
+          cfg: REBOUND_CONFIG, channel: 'rebound', sector, fromDate: state.startDate || null,
+        })
+        if (inspectedR.planned?.action === 'open') {
+          confirmed.push(makeConfirmed({
+            code, name, row: rowR, sig: inspectedR.planned.dir, channel: 'rebound', strategy: 'rebound',
+            strategies: ['rebound'], cfg: REBOUND_CONFIG,
+          }))
+        } else if (inspectedR.rawSignal && (taskOf(code, 'rebound') || rejectedOf(code, 'rebound') || zeroOf(code, 'rebound'))) {
+          const detail = notNewOpen(inspectedR, rowR)
+          pushUnconfirmed({
+            code, name, channel: 'rebound', kind: detail.kind, reason: detail.reason,
+            dir: inspectedR.rawSignal, lastSignalDate: inspectedR.lastSignalDate,
+            daysSinceLastSignal: inspectedR.daysSinceLastSignal, dedupeDays: inspectedR.dedupeDays,
+          })
         }
       }
     }
@@ -1282,7 +1374,12 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
             state.seen.add(key)
             alerts.push(a)
             try {
-              journal?.write?.({ at, type: 'trend', kind: 'confirm', code: c.code, name: c.name, dir: a.dir, price: c.closeMain ?? c.close, level: a.level, text: a.text, day: target, dataDate: target, dataAt: state.updatedAt, close: c.close, ratio: c.ratio })
+              journal?.write?.({
+                at, type: 'trend', kind: 'confirm', code: c.code, name: c.name, dir: a.dir,
+                price: c.closeMain ?? c.close, level: a.level, text: a.text, day: target,
+                dataDate: target, dataAt: state.updatedAt, close: c.close, ratio: c.ratio,
+                channel: c.channel, strategy: c.strategy, accepted: c.accepted, reject: c.reject || null,
+              })
             } catch { /* 日志失败不影响提醒 */ }
           }
         }
@@ -1378,7 +1475,10 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
       } catch { /* 日志失败不影响提醒 */ }
     }
     state.lastAlerts = alerts
-    for (const a of alerts) state.recent.push({ at: a.at, kind: a.kind, code: a.code, name: a.name, dir: a.dir, price: a.price, text: a.text, day: a.day })
+    for (const a of alerts) {
+      state.recent.push({ at: a.at, kind: a.kind, code: a.code, name: a.name, dir: a.dir, price: a.price, text: a.text, day: a.day })
+      if (a.kind === 'trigger') addTriggered(a.day, a.code)
+    }
     if (state.recent.length > 50) state.recent = state.recent.slice(-50)
     const skipDay = state.confirmDay || state.lastDate
     const skippedToday = new Set(
@@ -1443,6 +1543,15 @@ export function createTrendRuntime({ codes, catalogByCode, sectorOf, fetchSnapsh
         lots: p.lots, pnlPct: p.pnlPct,
       })),
       skipped: (state.skipped || []).slice(-200),
+      skippedToday: (state.skipped || [])
+        .filter((key) => key.endsWith(`|${skipDay}`))
+        .map((key) => {
+          const code = key.split('|')[0]
+          return {
+            code,
+            name: state.names?.get?.(code) || catalogByCode?.get?.(code)?.label || catalogByCode?.get?.(code)?.name || code,
+          }
+        }),
       zeroLots: (state.zeroLots || []).filter((p) => !skippedToday.has(p.code) && !manualToday.has(p.code)).map((p) => ({
         code: p.code, name: p.name, sector: p.sector, dir: p.dir, channel: p.channel, strategy: p.strategy,
         entryDate: p.entryDate, entryPrice: p.entryPrice ?? p.entryRef, stopPrice: p.stopPrice ?? p.stop,

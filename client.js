@@ -795,6 +795,7 @@ window.__ModuleLoader__.load({
       .frr-hint{color:var(--dsw-alias-label-quaternary,#6b7280);font-size:11.5px;line-height:1.6}
       .frr-matches{display:flex;align-items:center;gap:6px;flex-wrap:wrap;width:100%;margin-top:2px}
       .frr-note{color:var(--dsw-alias-label-quaternary,#6b7280);font-size:11.5px;line-height:1.7;margin:0 0 10px}
+      .frr-unconfirmed-head{margin:10px 0 4px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l3,rgba(255,255,255,.055))}
       .frr-err{margin-top:14px;padding:9px 12px;border-radius:8px;font-size:12px;
         color:#e88a7a;background:color-mix(in srgb, var(--dsw-alias-state-error-primary,#e05252) 10%, transparent);
         border:1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary,#e05252) 30%, transparent)}
@@ -1460,6 +1461,11 @@ window.__ModuleLoader__.load({
       const confirmed = state.confirmed || []
       const rankOf = new Map(confirmed.map((c) => [c.code, c.rank]))
       const unconfirmed = state.unconfirmed || []
+      const skippedSignalList = Array.isArray(state.skippedToday) ? state.skippedToday : []
+      const UNCONFIRMED_TEXT = {
+        rule: '规则未通过', dedupe: '信号去重', holding: '已有持仓', reverse: '反手信号',
+        stopped: '今日已止损', data: '数据未定稿',
+      }
       const manualCodes = new Set(positions.map((p) => p.code))
       const skippedKeys = new Set([...(state.skipped || []), ...skippedLocal])
       const skipDay = state.confirmDay || state.date
@@ -1830,6 +1836,10 @@ window.__ModuleLoader__.load({
                     'div',
                     { className: 'frr-confirm-body' },
                     state.confirmWindow ? h('p', { className: 'frr-note' }, '入场：' + state.confirmWindow) : null,
+                    skippedSignalList.length
+                      ? h('p', { className: 'frr-note' },
+                          '已选择不买入：' + skippedSignalList.map((s) => s.name || s.code).join('、'))
+                      : null,
                     h(
                       'div',
                       { className: 'frr-list' },
@@ -1859,10 +1869,14 @@ window.__ModuleLoader__.load({
                             })
                           })
                         : h(Empty, null, '暂无收盘确认'),
-                      ...unconfirmed.slice(0, 8).map((u) =>
+                      unconfirmed.length
+                        ? h('p', { className: 'frr-note frr-unconfirmed-head' },
+                            `未成为新开仓信号（${unconfirmed.length}）：`)
+                        : null,
+                      ...unconfirmed.map((u) =>
                         h(Item, {
-                          key: 'u' + u.code,
-                          name: `${u.name || u.code} 未确认`,
+                          key: 'u' + (u.channel || 'main') + u.code + (u.kind || ''),
+                          name: `${u.name || u.code} · ${UNCONFIRMED_TEXT[u.kind] || '未确认'}`,
                           dir: 0,
                           rejected: true,
                           meta: u.reason,

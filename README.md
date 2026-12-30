@@ -313,7 +313,7 @@ There is no standalone settings page, enable switch or quiet hours any more; rem
 
 ## Install
 
-Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2`** (0.3.x; a build that provides the `webServer` service). It also consumes the shared **`dsh-futures-data`** service via `inject: ['webServer', 'futuresData']` for snapshots, weighted daily bars, options and calendar data. `package.json` pins the published GitHub tag `codeway3/dsh-futures-data#v0.1.1`; standalone/published installs must install the base package as a resolvable dependency too.
+Requires Node.js 24.22.3+ / 26.13.1+ and **DSH `^0.3.0-rc.2 || ^0.4.0-rc.1`** (0.3.x / 0.4.x; a build that provides the `webServer` service). It also consumes the shared **`dsh-futures-data`** service via `inject: ['webServer', 'futuresData']` for snapshots, weighted daily bars, options and calendar data. `package.json` pins the published GitHub tag `codeway3/dsh-futures-data#v0.1.1`; standalone/published installs must install the base package as a resolvable dependency too.
 
 1. Link or copy this package into the profile's `node_modules`:
 

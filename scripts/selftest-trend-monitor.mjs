@@ -502,6 +502,129 @@ await testAsync('runtime：辅2 反弹开仓也进入收盘确认', async () => 
   assert.equal(rb.accepted, true, '有开仓任务时应接受')
 })
 
+await testAsync('runtime：已有前序信号并持仓时不再列为新的收盘确认', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-holding-'))
+  const file = path.join(tmp, 'cache.json')
+  const closes = Array.from({ length: 140 }, (_, i) => 100 * Math.exp(0.004 * i + 0.00002 * i * i))
+  const endDate = new Date('2026-11-11')
+  const bars = closes.map((c, i) => {
+    const d = new Date(endDate); d.setDate(d.getDate() - (closes.length - 1 - i))
+    const o = i ? closes[i - 1] : c
+    return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.15, l: Math.min(o, c) - 0.15, v: 6000 }
+  })
+  // 最后两根都放量突破：前一根成为信号并在末根入场，末根虽有原始突破，
+  // 但状态机已有持仓，不应再当成新的开仓确认。
+  bars[bars.length - 2].v = 30000
+  bars[bars.length - 1].v = 30000
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-11T15:20:00+08:00').getTime(), bars: { RB: bars } }))
+  const fixedNow = () => new Date('2026-11-11T15:20:00+08:00')
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [],
+    fetchBars: async () => [],
+    now: fixedNow,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const body = await rt.tick({ equity: 1000000 })
+  assert.ok(!body.confirmed.some((c) => c.code === 'RB0'), '已有持仓的信号不应出现在 confirmed')
+  const u = body.unconfirmed.find((x) => x.code === 'RB0')
+  assert.ok(u, '触发过的品种必须出现在未确认列表')
+  assert.equal(u.kind, 'holding', '应标明是已有前序信号/持仓')
+  assert.match(String(u.reason), /2026-11-10/, '原因应包含前序信号日期')
+  assert.match(String(u.reason), /持有/, '原因应说明策略状态为持有')
+  assert.ok(!(body.alerts || []).some((a) => a.kind === 'confirm' && a.code === 'RB0'), '不应再推送新的确认提醒')
+})
+
+await testAsync('runtime：信号去重窗口内再次突破列为去重并给出剩余天数', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-dedupe-'))
+  const file = path.join(tmp, 'cache.json')
+  const closes = Array.from({ length: 140 }, (_, i) => 100 * Math.exp(0.004 * i + 0.00002 * i * i))
+  const endDate = new Date('2026-11-11')
+  const bars = closes.map((c, i) => {
+    const d = new Date(endDate); d.setDate(d.getDate() - (closes.length - 1 - i))
+    const o = i ? closes[i - 1] : c
+    return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.15, l: Math.min(o, c) - 0.15, v: 6000 }
+  })
+  // 130 根放量突破成为前序信号，次根盘中触及止损离场；末根再次突破但只隔 9 个交易日，
+  // 落在默认 20 日去重窗口内。
+  bars[130].v = 30000
+  bars[131].l = bars[131].c * 0.5
+  bars[bars.length - 1].v = 30000
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-11T15:20:00+08:00').getTime(), bars: { RB: bars } }))
+  const fixedNow = () => new Date('2026-11-11T15:20:00+08:00')
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [],
+    fetchBars: async () => [],
+    now: fixedNow,
+    journal: { write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  const body = await rt.tick({ equity: 1000000 })
+  assert.ok(!body.confirmed.some((c) => c.code === 'RB0'), '去重窗口内的信号不应出现在 confirmed')
+  const u = body.unconfirmed.find((x) => x.code === 'RB0')
+  assert.ok(u, '触发过的品种必须出现在未确认列表')
+  assert.equal(u.kind, 'dedupe', '应标明是信号去重')
+  assert.equal(u.lastSignalDate, '2026-11-02', '应给出上次信号日期')
+  assert.equal(u.daysSinceLastSignal, 9, '应给出距今交易日数')
+  assert.equal(u.dedupeDays, 20, '应给出当前去重窗口')
+  assert.match(String(u.reason), /信号去重/, '原因应明确是信号去重')
+  assert.match(String(u.reason), /还差 11 个交易日/, '原因应给出剩余交易日')
+  assert.ok(!/去重\/组合层/.test(String(u.reason)), '不能再使用模糊的兜底文案')
+})
+
+await testAsync('runtime：触发集合不因 recent 只保留 50 条而丢失', async () => {
+  const { createTrendRuntime } = await import('../trend-runtime.js')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt-triggered-'))
+  const file = path.join(tmp, 'cache.json')
+  const journalFile = path.join(tmp, 'alerts.jsonl')
+  const closes = Array.from({ length: 140 }, (_, i) => 100 + 0.3 * i)
+  const endDate = new Date('2026-11-11')
+  const bars = closes.map((c, i) => {
+    const d = new Date(endDate); d.setDate(d.getDate() - (closes.length - 1 - i))
+    const o = i ? closes[i - 1] : c
+    return { date: d.toISOString().slice(0, 10), o, c, h: Math.max(o, c) + 0.2, l: Math.min(o, c) - 0.2, v: 6000 }
+  })
+  fs.writeFileSync(file, JSON.stringify({ updatedAt: new Date('2026-11-11T15:20:00+08:00').getTime(), bars: { RB: bars } }))
+  // RB0 的触发记录最先写入，后面 60 条其它触发会把 RB0 挤出 recent 的最后 50 条。
+  const lines = [JSON.stringify({ type: 'trend', kind: 'trigger', code: 'RB0', name: '螺纹', dir: 'up', price: 1, text: '触发', day: '2026-11-11' })]
+  for (let i = 0; i < 60; i += 1) {
+    lines.push(JSON.stringify({ type: 'trend', kind: 'trigger', code: `X${i}0`, name: `X${i}`, dir: 'up', price: 1, text: '触发', day: '2026-11-11' }))
+  }
+  fs.writeFileSync(journalFile, lines.join('\n') + '\n')
+  const fixedNow = () => new Date('2026-11-11T15:20:00+08:00')
+  const rt = createTrendRuntime({
+    codes: ['RB0'],
+    catalogByCode: new Map([['RB0', { label: '螺纹' }]]),
+    sectorOf: () => '黑色',
+    fetchSnapshots: async () => [],
+    fetchBars: async () => [],
+    now: fixedNow,
+    journal: { file: journalFile, write: () => true },
+    cacheFile: file,
+    suppressFile: path.join(tmp, 'suppress.json'),
+    startFile: path.join(tmp, 'start.json'),
+  })
+  assert.ok(!rt.state.recent.some((a) => a.kind === 'trigger' && a.code === 'RB0'), '前提：RB0 已被挤出最近 50 条')
+  assert.ok(rt.state.triggeredByDay.get('2026-11-11')?.has('RB0'), '应按日从日志恢复完整触发集合')
+  const body = await rt.tick({ equity: 1000000 })
+  const u = body.unconfirmed.find((x) => x.code === 'RB0')
+  assert.ok(u, '即使被挤出 recent，触发过的品种仍应进入未确认列表')
+  assert.equal(u.kind, 'rule')
+  assert.match(String(u.reason), /量比/, '规则未通过时应给出具体规则原因')
+})
+
 await testAsync('runtime：日线刷新失败时不会每 tick 全量重拉', async () => {
   const { createTrendRuntime } = await import('../trend-runtime.js')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'trend-rt9-'))

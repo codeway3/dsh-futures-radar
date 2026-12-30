@@ -516,6 +516,47 @@ export function planVariety(series, { cfg = TREND_DEFAULTS, channel = 'main', se
 }
 
 /**
+ * 与 planVariety 同源，并附带「最后一根 K 线为什么不是新开仓」的诊断信息。
+ * 确认扫描用它判断口径，避免用原始 breakoutSignal 把「已有持仓」或「信号去重」
+ * 误当成新的开仓确认。
+ *
+ * @returns {{
+ *   planned: object|null,
+ *   rawSignal: number,
+ *   lastSignalDate: string|null,
+ *   daysSinceLastSignal: number|null,
+ *   dedupeDays: number,
+ *   dedupeOk: boolean,
+ *   held: {dir:number, signalDate:string|null, entryDate:string|null}|null,
+ *   stoppedToday: {dir:number, exitDate:string|null}|null,
+ * }}
+ */
+export function diagnoseVariety(series, { cfg = TREND_DEFAULTS, channel = 'main', sector = '其他', fromDate = null } = {}) {
+  const signalFn = channel === 'main' ? breakoutAt : reboundAt
+  const { pos, stoppedToday, lastSignalIndex } = replaySeries(series, { cfg, signalFn, sector, fromDate })
+  const i = series.length - 1
+  const rawSignal = signalFn(series, i, cfg)
+  const daysSinceLastSignal = Number.isFinite(lastSignalIndex) ? i - lastSignalIndex : null
+  const lastSignalDate = Number.isFinite(lastSignalIndex) && series[lastSignalIndex]
+    ? series[lastSignalIndex].date
+    : null
+  return {
+    planned: planVariety(series, { cfg, channel, sector, fromDate }),
+    rawSignal,
+    lastSignalDate,
+    daysSinceLastSignal,
+    dedupeDays: cfg.dedupeDays,
+    dedupeOk: daysSinceLastSignal === null || daysSinceLastSignal >= cfg.dedupeDays,
+    held: pos
+      ? { dir: pos.dir, signalDate: pos.signalDate || null, entryDate: pos.entryDate || null }
+      : null,
+    stoppedToday: stoppedToday
+      ? { dir: stoppedToday.dir, exitDate: stoppedToday.exitDate || null }
+      : null,
+  }
+}
+
+/**
  * 组合层：排序 + 并发/板块硬限 + 反手合并。
  * @param {Array} tasks 各品种 planVariety 的结果（含 null）
  * @param {Array} openPositions 当前已持有的品种 [{code,sector,dir}]
